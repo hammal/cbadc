@@ -29,6 +29,12 @@ Circuit realizations and delta-sigma synthesis remain separate modules.
   support circuit validation.
 - The delta-sigma bridge is an optional dependency. Its output uses the same
   `Frontend` simulation and measurement path.
+- Fixed DC STF normalization in `Frontend.from_delsig_ntf` for DAC pulses
+  extending past a clock period, such as `(0.25, 1.25)`. Pulse history adds
+  sampled states beyond the continuous-time filter order; normalization now
+  solves the complete sampled state-and-decision map, including the augmented
+  comparator readout and direct DAC feedthrough. Only analog-input coupling
+  is scaled, preserving the synthesized NTF, DAC timing, and quantizer levels.
 
 ### Migration
 
