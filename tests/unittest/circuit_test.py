@@ -316,6 +316,214 @@ def test_active_rc_preserves_batch_and_phase_matrices():
     np.testing.assert_array_equal(rc[1].A[0], rc.A[1])
 
 
+def _assert_active_rc_equivalent(actual, expected):
+    """Compare circuit dynamics, physical/derived components, and noise."""
+    for name in (
+        "A",
+        "B",
+        "C",
+        "D",
+        "C_hat",
+        "D_hat",
+        "Cint",
+        "Cp",
+        "C_design",
+        "Ctot",
+        "gm",
+        "Ro",
+        "Co",
+        "omega_u",
+        "DC_gain",
+        "GBWP",
+        "R_int",
+        "opamp_voltage_noise",
+        "opamp_current_noise",
+        "state_covariance",
+        "output_covariance",
+    ):
+        value, reference = getattr(actual, name), getattr(expected, name)
+        if reference is None:
+            assert value is None, name
+        else:
+            np.testing.assert_allclose(
+                value, reference, rtol=1e-12, atol=0, err_msg=name
+            )
+
+
+@pytest.mark.parametrize("gm", [None, 2e-3])
+@pytest.mark.parametrize("dc_gain", [1e3, np.inf])
+@pytest.mark.parametrize(
+    "noise",
+    [
+        {},
+        {"thermal_noise": False},
+        {
+            "opamp_voltage_noise": [2e-9, 3e-9],
+            "opamp_current_noise": 4e-12,
+            "comparator_input_noise_rms": [1e-3, 2e-3],
+            "temperature": 350.0,
+        },
+        {"thermal_noise": False, "v_n": [2e-9, 3e-9]},
+    ],
+)
+def test_active_rc_specifications_match_physical_parameters(gm, dc_gain, noise):
+    """Specs retain physical ABCD, parasitics, nominal sizing and noise modes."""
+    af = Frontend(
+        [[-2.0, 1.0], [0.5, -3.0]],
+        [[1.0, -1.0, 0.0], [0.0, 0.0, -2.0]],
+        np.eye(2),
+        dt=0.1,
+        C_hat=[[-1.0, 0.0]],
+        D_hat=[[0.25, 0.5]],
+    )
+    af.state_covariance = np.diag([1e-6, 2e-6])
+    af.output_covariance = np.diag([1e-6, 2e-6])
+    common = dict(Cp=[0.2e-12, 0.3e-12], C_design=[2.5e-12, 3.5e-12], **noise)
+    cint, gbwp = [2e-12, 3e-12], 300e6
+    gm_reference = 1e-3 if gm is None else gm
+    physical = ActiveRC(
+        af,
+        cint,
+        gm_reference,
+        dc_gain / gm_reference,
+        gm_reference / (2 * np.pi * gbwp),
+        **common,
+    )
+    specs = {} if gm is None else {"gm": gm}
+    actual = ActiveRC(af, Cint=cint, DC_gain=dc_gain, GBWP=gbwp, **specs, **common)
+    _assert_active_rc_equivalent(actual, physical)
+    np.testing.assert_allclose(actual.gm, gm_reference)
+    np.testing.assert_allclose(actual.DC_gain, dc_gain)
+    np.testing.assert_allclose(actual.GBWP, gbwp)
+
+
+@pytest.mark.parametrize("explicit_gm", [False, True])
+def test_active_rc_specifications_broadcast_batches_states_and_cyclic_phases(
+    explicit_gm,
+):
+    """Two gm/ideal phases and three GBWP phases combine into six phases."""
+    scale = np.array([[[[1.0]], [[2.0]]], [[[3.0]], [[4.0]]]])
+    af = Frontend(
+        scale * np.array([[-2.0, 1.0], [0.5, -3.0]]),
+        scale * np.array([[1.0, -1.0, 0.0], [0.0, 0.0, -2.0]]),
+        np.eye(2),
+        dt=0.1,
+    )
+    af.state_covariance = np.broadcast_to(np.diag([1e-6, 2e-6]), (2, 2, 2, 2))
+    gm = (
+        np.array([[[1e-3, 2e-3], [3e-3, 4e-3]]])
+        if explicit_gm
+        else np.full((1, 1, 2), 1e-3)
+    )
+    dc_gain = np.array([[1e3, 2e3], [3e3, 4e3]])
+    gbwp = np.array([[[100e6, 200e6], [300e6, 400e6], [500e6, 600e6]]])
+    common = dict(
+        Cint=np.array([[2e-12, 3e-12], [2.2e-12, 2.8e-12]]),
+        Cp=np.array([[[0.2e-12, 0.3e-12], [0.3e-12, 0.2e-12]]]),
+        C_design=[2.2e-12, 3.3e-12],
+        opamp_voltage_noise=[2e-9, 3e-9],
+        opamp_current_noise=np.array([[1e-12, 2e-12], [3e-12, 4e-12]]),
+    )
+    # Expand independently of the component helpers used by ActiveRC.
+    gm_full = np.broadcast_to(gm[:, np.arange(6) % gm.shape[1]], (2, 6, 2))
+    gain_full = np.broadcast_to(dc_gain[:, None, :], (2, 6, 2))
+    gbwp_full = np.broadcast_to(gbwp[:, np.arange(6) % 3], (2, 6, 2))
+    physical = ActiveRC(
+        af,
+        gm=gm,
+        Ro=gain_full / gm_full,
+        Co=gm_full / (2 * np.pi * gbwp_full),
+        **common,
+    )
+    specs = {"gm": gm} if explicit_gm else {}
+    actual = ActiveRC(af, DC_gain=dc_gain, GBWP=gbwp, **specs, **common)
+    assert (actual.J, actual.K, actual.N_ideal) == (2, 6, 2)
+    _assert_active_rc_equivalent(actual, physical)
+    np.testing.assert_allclose(actual.DC_gain, gain_full)
+    np.testing.assert_allclose(actual.GBWP, gbwp_full)
+    _assert_active_rc_equivalent(actual[1], physical[1])
+
+
+@pytest.mark.parametrize("gm", [None, 2e-3])
+@pytest.mark.parametrize(
+    "specs", [{"DC_gain": 1e3, "Co": 1e-12}, {"Ro": 1e6, "GBWP": 300e6}]
+)
+def test_active_rc_allows_one_specification_with_other_physical_parameter(gm, specs):
+    """Each specification can independently replace its physical parameter."""
+    af = Frontend([[-2.0]], [[1.0, -1.0]], [[1.0]], dt=0.1)
+    reference_gm = 1e-3 if gm is None else gm
+    physical = ActiveRC(
+        af,
+        Cint=2e-12,
+        gm=reference_gm,
+        Ro=specs["DC_gain"] / reference_gm if "DC_gain" in specs else specs["Ro"],
+        Co=reference_gm / (2 * np.pi * specs["GBWP"])
+        if "GBWP" in specs
+        else specs["Co"],
+    )
+    kwargs = {} if gm is None else {"gm": gm}
+    actual = ActiveRC(af, Cint=2e-12, **specs, **kwargs)
+    _assert_active_rc_equivalent(actual, physical)
+
+
+@pytest.mark.parametrize("name", ["gm", "DC_gain", "GBWP"])
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, -np.inf])
+def test_active_rc_rejects_nonpositive_or_nan_specifications(name, value):
+    """Invalid entries follow the physical component validation rules."""
+    af = Frontend(-np.eye(2), [[1.0, -1.0], [1.0, -1.0]], [[1.0, 0.0]], dt=0.1)
+    kwargs = dict(gm=1e-3, DC_gain=1e3, GBWP=300e6)
+    kwargs[name] = [1.0, value]
+    with pytest.raises(ValueError, match=f"{name} must be"):
+        ActiveRC(af, Cint=2e-12, **kwargs)
+
+
+@pytest.mark.parametrize("name", ["gm", "GBWP"])
+def test_active_rc_requires_finite_transconductance_and_bandwidth(name):
+    """Infinite DC gain is supported, but infinite gm or GBWP is not."""
+    af = Frontend([[-2.0]], [[1.0, -1.0]], [[1.0]], dt=0.1)
+    kwargs = dict(DC_gain=1e3, GBWP=300e6)
+    kwargs[name] = np.inf
+    with pytest.raises(ValueError, match=f"{name} must be finite and positive"):
+        ActiveRC(af, Cint=2e-12, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"Ro": 1e6, "Co": 1e-12}, "gm is required"),
+        ({"gm": 1e-3, "GBWP": 300e6}, "supply Ro or DC_gain"),
+        ({"DC_gain": 1e3}, "supply Co or GBWP"),
+        ({"Ro": 1e6, "DC_gain": 1e3, "GBWP": 300e6}, "choose Ro or DC_gain"),
+        ({"Co": 1e-12, "DC_gain": 1e3, "GBWP": 300e6}, "choose Co or GBWP"),
+    ],
+)
+def test_active_rc_rejects_missing_or_conflicting_opamp_parameters(kwargs, message):
+    """Each required physical parameter has exactly one source."""
+    af = Frontend([[-2.0]], [[1.0, -1.0]], [[1.0]], dt=0.1)
+    with pytest.raises(ValueError, match=message):
+        ActiveRC(af, Cint=2e-12, **kwargs)
+
+
+@pytest.mark.parametrize("name", ["DC_gain", "GBWP"])
+@pytest.mark.parametrize(
+    "value", [np.ones(3), np.ones((2, 3)), np.empty((0, 2)), np.empty((1, 0, 2))]
+)
+def test_active_rc_rejects_malformed_specification_arrays(name, value):
+    """Specification shapes use the same component rules as Ro and Co."""
+    af = Frontend(-np.eye(2), [[1.0, -1.0], [1.0, -1.0]], [[1.0, 0.0]], dt=0.1)
+    kwargs = dict(DC_gain=1e3, GBWP=300e6)
+    kwargs[name] = value
+    with pytest.raises(ValueError, match=name):
+        ActiveRC(af, Cint=2e-12, **kwargs)
+
+
+def test_active_rc_rejects_incompatible_specification_batches():
+    """Non-broadcastable specification batches keep the component error."""
+    af = Frontend([[-2.0]], [[1.0, -1.0]], [[1.0]], dt=0.1)
+    with pytest.raises(ValueError, match="incompatible J batch dimensions"):
+        ActiveRC(af, Cint=2e-12, DC_gain=np.ones((2, 1)), GBWP=np.ones((3, 1)))
+
+
 def test_gmc_thermal_noise_uses_fixed_gm_and_actual_capacitance():
     """Each (j, k) noise intensity follows its own Ctot and finite Ro."""
     af = Frontend([[-2.0]], [[1.0, -1.0]], [[1.0]], dt=0.01)
