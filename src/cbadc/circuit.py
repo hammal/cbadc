@@ -604,6 +604,12 @@ class ActiveRC(Frontend):
     frontend cannot be wrapped again. ``Ro = inf`` removes the integrator
     leak while retaining the finite op-amp pole at ``-omega_t``.
 
+    Specify the op-amp through physical ``gm, Ro, Co`` or through linear
+    ``DC_gain`` (V/V) and ``GBWP`` (Hz). The specifications resolve to
+    ``Ro = DC_gain/gm`` and ``Co = gm/(2*pi*GBWP)``. When either specification
+    is supplied, omitting ``gm`` uses a reference value of ``1e-3`` S. This
+    is a parameterization choice, not a device-sizing recommendation.
+
     With thermal noise enabled, the physical integration resistor contributes
     an independent current with one-sided PSD ``4*k_B*T/R_int`` at each
     integrator capacitor. Optional input-referred op-amp voltage noise ``e_n``
@@ -622,12 +628,18 @@ class ActiveRC(Frontend):
     ----------
     af : Frontend
         Ideal continuous-time frontend, left unchanged.
-    Cint, Co : float or array_like, shape (N,), (J, N), or (J, K, N)
-        Actual integration and op-amp pole capacitances in farads.
-    gm : float or array_like, shape (N,), (J, N), or (J, K, N)
-        Op-amp transconductance in siemens.
-    Ro : float or array_like, shape (N,), (J, N), or (J, K, N)
-        Op-amp output resistance in ohms; ``inf`` gives infinite DC gain.
+    Cint : float or array_like, shape (N,), (J, N), or (J, K, N)
+        Actual integration capacitance in farads.
+    gm : float or array_like, shape (N,), (J, N), or (J, K, N), optional
+        Finite positive op-amp transconductance in siemens. Required for
+        physical-parameter initialization; defaults to the reference
+        ``1e-3`` S when ``DC_gain`` or ``GBWP`` is supplied.
+    Ro : float or array_like, shape (N,), (J, N), or (J, K, N), optional
+        Positive op-amp output resistance in ohms; ``inf`` gives infinite DC
+        gain. Supply either ``Ro`` or ``DC_gain``, never both.
+    Co : float or array_like, shape (N,), (J, N), or (J, K, N), optional
+        Finite positive op-amp pole capacitance in farads. Supply either
+        ``Co`` or ``GBWP``, never both.
     omega_u : float or array_like, shape (N,), optional
         Integrator reference angular frequency in rad/s. Defaults to the
         largest absolute entry of each ideal ``[A | B]`` row over ``J, K``.
@@ -641,6 +653,14 @@ class ActiveRC(Frontend):
     C_design : float or array_like, shape (N,), (J, N), or (J, K, N), optional
         Nominal total capacitance used to size ``R_int``, in farads. Defaults
         to ``Cint``.
+    DC_gain : float or array_like, shape (N,), (J, N), or (J, K, N), optional
+        Positive linear op-amp DC voltage gain in V/V, not decibels.
+        Resolves ``Ro = DC_gain/gm``; ``inf`` removes integrator leakage.
+        Component batches broadcast and cyclic phases repeat as for ``Ro``.
+    GBWP : float or array_like, shape (N,), (J, N), or (J, K, N), optional
+        Finite positive op-amp gain-bandwidth product in Hz, not rad/s.
+        Resolves ``Co = gm/(2*pi*GBWP)``. Component batches broadcast and
+        cyclic phases repeat as for ``Co``.
     thermal_noise : bool, optional
         Add Johnson noise of the physical ``R_int`` to inherited state noise.
         Defaults to ``True``; pass ``False`` for a noiseless circuit model.
@@ -667,6 +687,15 @@ class ActiveRC(Frontend):
     ActiveRC
         Independent ``2N``-state circuit realization.
 
+    Examples
+    --------
+    Use gain and bandwidth specifications with the reference transconductance:
+
+    >>> ideal, _ = Frontend.leapfrog(N=3, OSR=32, BW=1e6)
+    >>> rc = ActiveRC(ideal, Cint=2e-12, Cp=0.2e-12, DC_gain=1e3, GBWP=300e6)
+    >>> float(rc.gm[0, 0, 0]), float(rc.Ro[0, 0, 0])
+    (0.001, 1000000.0)
+
     References
     ----------
     .. [1] Analog Devices, `MT-047: Op Amp Noise
@@ -681,14 +710,16 @@ class ActiveRC(Frontend):
         self,
         af: Frontend,
         Cint: ArrayLike,
-        gm: ArrayLike,
-        Ro: ArrayLike,
-        Co: ArrayLike,
+        gm: Optional[ArrayLike] = None,
+        Ro: Optional[ArrayLike] = None,
+        Co: Optional[ArrayLike] = None,
         omega_u: Optional[ArrayLike] = None,
         v_n: Optional[ArrayLike] = None,
         *,
         Cp: Optional[ArrayLike] = None,
         C_design: Optional[ArrayLike] = None,
+        DC_gain: Optional[ArrayLike] = None,
+        GBWP: Optional[ArrayLike] = None,
         thermal_noise: bool = True,
         temperature: float = 300.0,
         opamp_voltage_noise: Optional[ArrayLike] = None,
@@ -709,6 +740,18 @@ class ActiveRC(Frontend):
             raise ValueError("choose circuit noise parameters or v_n, not both")
         if not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and positive")
+        if Ro is not None and DC_gain is not None:
+            raise ValueError("choose Ro or DC_gain, not both")
+        if Co is not None and GBWP is not None:
+            raise ValueError("choose Co or GBWP, not both")
+        if gm is None:
+            if DC_gain is None and GBWP is None:
+                raise ValueError("gm is required unless DC_gain or GBWP is supplied")
+            gm = 1e-3
+        if Ro is None and DC_gain is None:
+            raise ValueError("supply Ro or DC_gain")
+        if Co is None and GBWP is None:
+            raise ValueError("supply Co or GBWP")
 
         def positive(value: ArrayLike, name: str) -> np.ndarray:
             try:
@@ -728,14 +771,20 @@ class ActiveRC(Frontend):
             else _component(C_design, "C_design", N)
         )
         self.gm = _component(gm, "gm", N)
-        self.Ro = _component(Ro, "Ro", N)
-        self.Co = _component(Co, "Co", N)
-        for name in ("Cint", "C_design", "gm", "Co"):
-            value = getattr(self, name)
+        ro_name = "Ro" if DC_gain is None else "DC_gain"
+        co_name = "Co" if GBWP is None else "GBWP"
+        ro = _component(Ro if DC_gain is None else DC_gain, ro_name, N)
+        co = _component(Co if GBWP is None else GBWP, co_name, N)
+        for name, value in (
+            ("Cint", self.Cint),
+            ("C_design", self.C_design),
+            ("gm", self.gm),
+            (co_name, co),
+        ):
             if not np.all(np.isfinite(value)) or np.any(value <= 0):
                 raise ValueError(f"{name} must be finite and positive")
-        if np.any(np.isnan(self.Ro)) or np.any(self.Ro <= 0):
-            raise ValueError("Ro must be positive or infinite")
+        if np.any(np.isnan(ro)) or np.any(ro <= 0):
+            raise ValueError(f"{ro_name} must be positive or infinite")
         if not np.all(np.isfinite(self.Cp)) or np.any(self.Cp < 0):
             raise ValueError("Cp must be finite and nonnegative")
         self.opamp_voltage_noise = _component(
@@ -775,8 +824,8 @@ class ActiveRC(Frontend):
             self.Cp,
             self.C_design,
             self.gm,
-            self.Ro,
-            self.Co,
+            ro,
+            co,
             self.opamp_voltage_noise,
             self.opamp_current_noise,
         )
@@ -784,6 +833,14 @@ class ActiveRC(Frontend):
         if not np.all(np.isfinite(self.Ctot)) or np.any(self.Ctot <= 0):
             raise ValueError("Cint + Cp must be finite and positive")
         gm_actual = _phases(self.gm, J, K, N)
+        # Resolve only after combining component axes: phase counts need not
+        # match or broadcast directly (e.g. two gm phases and three GBWP phases).
+        self.Ro = ro if DC_gain is None else _phases(ro, J, K, N) / gm_actual
+        self.Co = co if GBWP is None else gm_actual / (2 * np.pi * _phases(co, J, K, N))
+        if np.any(np.isnan(self.Ro)) or np.any(self.Ro <= 0):
+            raise ValueError("resolved Ro must be positive or infinite")
+        if not np.all(np.isfinite(self.Co)) or np.any(self.Co <= 0):
+            raise ValueError("resolved Co must be finite and positive")
         Co_actual = _phases(self.Co, J, K, N)
         self.GBWP = gm_actual / (2 * np.pi * Co_actual)
         self.DC_gain = gm_actual * _phases(self.Ro, J, K, N)
