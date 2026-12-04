@@ -2032,6 +2032,52 @@ class Frontend(StateSpace):
         """
         return Discretization(self)
 
+    def _edge_discretizations(self, errors: ArrayLike):
+        """Build maps for a repeating sequence of clock edge errors.
+
+        Parameters
+        ----------
+        errors : array_like, shape (Q,)
+            Nonempty, finite sequence of edge errors in seconds. Every
+            resulting interval must be positive.
+
+        Returns
+        -------
+        maps : list of Discretization
+            One discretization for each distinct interval.
+        lookup : ndarray of int, shape (P + 1,)
+            Map indices for the P repeating phases, followed by the first
+            interval from an initial error of zero. P is the least common
+            multiple of Q and the frontend's cyclic period.
+        """
+        errors = np.asarray(errors, dtype=float)
+        if errors.ndim != 1 or not errors.size or not np.isfinite(errors).all():
+            raise ValueError("edge errors must be a nonempty finite 1-D array")
+        if self.discrete:
+            raise ValueError("edge jitter requires a continuous-time frontend")
+        pulses = list(self.dac) + [w for w in self.input if isinstance(w, Samples)]
+        long_pulses = any(w.window is not None and sum(w.window) > 1 for w in pulses)
+        period = math.lcm(self.K, errors.size)
+        phases = np.arange(period)
+        intervals = (
+            self.dt
+            + errors[(phases - 1) % errors.size]
+            - errors[(phases - 2) % errors.size]
+        )
+        intervals = np.r_[intervals, self.dt + errors[0]]
+        if np.any(intervals <= 0) or not np.isfinite(intervals).all():
+            raise ValueError("edge errors must produce finite positive intervals")
+        if long_pulses:
+            maps = [
+                Discretization(self, dt=duration, periods=intervals[:-1],
+                               phase=k if k < period else 1 % period)
+                for k, duration in enumerate(intervals)
+            ]
+            return maps, np.arange(intervals.size)
+        durations, inverse = np.unique(intervals, return_inverse=True)
+        maps = [Discretization(self, dt=duration) for duration in durations]
+        return maps, inverse
+
     # -- simulation ------------------------------------------------------------
     def simulate(
         self,
@@ -2042,6 +2088,7 @@ class Frontend(StateSpace):
         threads: Optional[int] = None,
         verbose: bool = True,
         seed: Optional[int] = 98123591265830293457639481,
+        edge_errors: Optional[ArrayLike] = None,
     ) -> dict[str, np.ndarray]:
         """Simulate ``size`` clock periods from the model's ``A, B, C, D``.
 
@@ -2086,6 +2133,13 @@ class Frontend(StateSpace):
         seed : int or None, optional
             Seed for this run's noise draws; defaults to
             ``98123591265830293457639481``. ``None`` draws a fresh seed.
+        edge_errors : array_like, optional
+            Possible clock-edge errors in seconds. The initial error is zero;
+            subsequent errors cycle through this array. All batch members
+            share the same clock. Pulse windows scale with the period in which
+            the pulse starts. Long-pulse startup uses the repeating timing
+            history, which can leave a persistent state offset. Flicker noise
+            and discrete-time models are not supported with edge errors.
 
         Returns
         -------
@@ -2094,7 +2148,7 @@ class Frontend(StateSpace):
             ``u`` ``(size, L, J)``, twin readout ``y_hat``
             ``(size, M_hat, J)``, frontend ``x`` and twin ``x_hat``
             ``(size, N, J)``, comparator ``y`` ``(size, M, J)``, and
-            clock-edge time ``t[i] = i*dt`` ``(size,)``.
+            clock-edge time ``t`` ``(size,)``, including edge errors if set.
         """
         from .simulation import simulate
 
@@ -2107,6 +2161,7 @@ class Frontend(StateSpace):
             threads,
             verbose,
             seed,
+            edge_errors=edge_errors,
         )
 
     # -- synthesis ------------------------------------------------------------
@@ -2682,13 +2737,20 @@ class Discretization:
         One-step maps of the supplied converter.
     """
 
-    def __init__(self, af: Frontend):
+    def __init__(self, af: Frontend, *, dt: Optional[float] = None,
+                 periods: Optional[np.ndarray] = None, phase: int = 0):
         """Build one-step state and comparator maps for ``af``.
 
         Parameters
         ----------
         af : Frontend
             Converter whose continuous or discrete matrices are clocked.
+        dt : float, optional
+            Integration period in seconds; defaults to the frontend clock period.
+        periods : ndarray, optional
+            Repeating clock periods for the history of long pulses.
+        phase : int, optional
+            Index of the current period in ``periods``.
 
         Returns
         -------
@@ -2696,7 +2758,12 @@ class Discretization:
             Stores the maps and their state layout on this instance.
         """
         self.af = af
-        self.dt, self.N, self.M, self.L, self.K = af.dt, af.N, af.M, af.L, af.K
+        self.dt, self.N, self.M, self.L, self.K = (
+            af.dt if dt is None else float(dt), af.N, af.M, af.L, af.K
+        )
+        if not np.isfinite(self.dt) or self.dt <= 0:
+            raise ValueError("discretization period must be finite and positive")
+        self._periods, self._phase = periods, phase
         N, M, L, K, dt = self.N, self.M, self.L, self.K, self.dt
         # Discrete-time maps use only the initial value of each pulse.
         if af.discrete:
@@ -2772,7 +2839,10 @@ class Discretization:
         spans = [w.window or (0.0, 1.0) for _, w in pulse_sources]
         # A pulse ending past T needs its earlier decision or sample retained.
         lags = [
-            0 if af.discrete else max(0, int(np.ceil(d + wd - 1e-12)) - 1)
+            0 if af.discrete else max(0, int(np.ceil(
+                (d + wd) * (1 if periods is None else np.max(periods) / np.min(periods))
+                - 1e-12
+            )) - 1)
             for d, wd in spans
         ]
         self.r = max(lags[:M], default=0)
@@ -2838,9 +2908,16 @@ class Discretization:
             x0_R = w.x0[0][w.restart]
             C_R = np.where(quiet, 0.0, full.C[..., restart_masks[q]])
             for lag in range(lags[q] + 1):
-                if not delay <= lag < delay + width:
+                if periods is None:
+                    origin, age = dt, lag * dt
+                elif lag == 0:
+                    origin, age = dt, 0.0
+                else:
+                    history = periods[(phase - np.arange(lag - 1, -1, -1)) % len(periods)]
+                    origin, age = history[0], float(history.sum())
+                if not delay * origin <= age < (delay + width) * origin:
                     continue
-                edge = C_R @ (expm(A_R * ((lag - delay) * dt)) @ x0_R[..., None])
+                edge = C_R @ (expm(A_R * (age - delay * origin)) @ x0_R[..., None])
                 if lag == 0:
                     self.D_L[..., ell] += edge[..., 0]
                 else:
@@ -2980,8 +3057,9 @@ class Discretization:
         ``pulses[q] = (coupling, A_R, x0_R)`` and ``spans[q] = (d, w)``.
         For lag ``j``, integrate
         ``exp(A_PP*(T-t)) @ coupling @ exp(A_R*(t+j*T-d*T)) @ x0_R`` over
-        ``[0,T]`` intersected with ``[(d-j)T,(d+w-j)T]``. Here ``T=dt`` and
-        the result goes in that lag's drive column.
+        ``[0,T]`` intersected with the pulse window. With varying periods,
+        the pulse window uses its starting period and its age is the sum of
+        intervening periods.
         """
         af, N_x, dt = self.af, self.N_x, self.dt
         J_m, K, N_P = A_PP.shape[:3]
@@ -2997,12 +3075,21 @@ class Discretization:
             x_rows[..., row, col] = 1.0
         for q, (coupling, A_R, x0_R) in enumerate(pulses):
             delay, width = spans[q]
-            t_start, t_stop = delay * dt, (delay + width) * dt
             for j in range(lags[q] + 1):
-                on, off = max(0.0, t_start - j * dt), min(dt, t_stop - j * dt)
+                if self._periods is None:
+                    origin, age = dt, j * dt
+                elif j == 0:
+                    origin, age = dt, 0.0
+                else:
+                    history = self._periods[
+                        (self._phase - np.arange(j, 0, -1)) % len(self._periods)
+                    ]
+                    origin, age = history[0], float(history.sum())
+                t_start, t_stop = delay * origin, (delay + width) * origin
+                on, off = max(0.0, t_start - age), min(dt, t_stop - age)
                 if off <= on + 1e-15 * dt:
                     continue
-                x_on = expm(A_R * (on + j * dt - t_start)) @ x0_R
+                x_on = expm(A_R * (on + age - t_start)) @ x0_R
                 E = expm(_block(A_PP, coupling, A_R) * (off - on))
                 column = expm(A_PP * (dt - off)) @ E[..., :N_P, N_P:] @ x_on[..., None]
                 c = N_x + q if j == 0 else memory_index[q, j]
@@ -3071,7 +3158,8 @@ class Discretization:
         return d
 
     def precompute_excitation(
-        self, excitation: np.ndarray, rng: np.random.Generator
+        self, excitation: np.ndarray, rng: np.random.Generator,
+        phase_indices: Optional[np.ndarray] = None,
     ) -> None:
         """Fill ``excitation`` with ``[e_z; e_y]`` for every step and member.
 
@@ -3092,6 +3180,8 @@ class Discretization:
             of clock steps and ``J`` the number of parallel batch members.
         rng : numpy.random.Generator
             Random generator for noise samples.
+        phase_indices : ndarray of int, optional
+            Selected map index at each edge; defaults to cyclic progression.
 
         Returns
         -------
@@ -3121,6 +3211,33 @@ class Discretization:
         # [:, :N_x, :] holds e_z, added to the state z[i]; [:, N_x:, :]
         # holds e_y, added to the comparator input y[i]. Both start at zero.
         excitation.fill(0.0)
+
+        if phase_indices is not None and phase_indices.size:
+            if phase_indices.shape != (size,):
+                raise ValueError("phase_indices must contain one index per edge")
+            if self.noise_factor is not None:
+                noise = rng.normal(size=(size - 1, N, J))
+                F = np.broadcast_to(self.noise_factor, (J, K, N_x, N))
+                excitation[1:, :N_x] += np.einsum(
+                    "ijab,ibj->iaj", F[:, phase_indices[1:]].transpose(1, 0, 2, 3), noise
+                )
+            if sampled:
+                for ell, wave in sampled:
+                    u = np.broadcast_to(wave.held(size, log=False), (size, J))
+                    B = np.broadcast_to(self.B_u[..., ell], (J, K, N_x))
+                    D = np.broadcast_to(self.D_L[..., ell], (J, K, M))
+                    excitation[1:, :N_x] += B[:, phase_indices[1:]].transpose(1, 2, 0) * u[:-1, None, :]
+                    excitation[:, N_x:] += D[:, phase_indices].transpose(1, 2, 0) * u[:, None, :]
+            C = np.broadcast_to(self.C, (J, K, M, N_x))
+            excitation[:, N_x:] += np.einsum(
+                "ijmn,inj->imj", C[:, phase_indices].transpose(1, 0, 2, 3), excitation[:, :N_x]
+            )
+            if af.output_covariance is not None:
+                excitation[:, N_x:] += np.einsum(
+                    "mk,ikj->imj", positive_semidefinite(af.output_covariance),
+                    rng.normal(size=(size, M, J)),
+                )
+            return
 
         # Write F w[i-1] first: out= overwrites, and only frontend states
         # receive white noise. Subsequent sources add to this same buffer.

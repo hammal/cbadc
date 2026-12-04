@@ -1063,6 +1063,7 @@ def test_per_frontend_blas_reuses_columns_and_matches_numpy(J):
             np.ones((K, N)),
             np.full(M, 2.0),
             False,
+            0,
         )
         if kernel is _linear_loop:
             dummy = np.zeros((1, K, 1, 1, _W))

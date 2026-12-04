@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from copy import copy
 from typing import Optional, Sequence
 
 import numba
@@ -10,6 +11,7 @@ import numpy as np
 from numba import njit as _njit
 from numba import prange as _prange
 from numpy.typing import ArrayLike
+from scipy.linalg import expm
 
 from .frontend import Discretization, Frontend, Samples
 
@@ -107,7 +109,7 @@ def _announce(
     )
 
 
-def _input_record(af: Frontend, size: int) -> np.ndarray:
+def _input_record(af: Frontend, size: int, times=None) -> np.ndarray:
     """``u`` ``(size, L, J)``: sample drive values or source trajectories.
 
     Columns shared by the batch are a broadcast view, so a Monte Carlo over
@@ -131,6 +133,12 @@ def _input_record(af: Frontend, size: int) -> np.ndarray:
     for ell, w in enumerate(af.input):
         if isinstance(w, Samples):
             u[:, ell] = w.held(size)
+        elif times is not None:
+            A = np.broadcast_to(w.A[:, 0], (w.J, w.N, w.N))
+            C = np.broadcast_to(w.C[:, 0, 0], (w.J, w.N))
+            x0 = np.broadcast_to(w.x0, (w.J, w.N))
+            P = expm(A[:, None] * times[None, :, None, None])
+            u[:, ell] = np.einsum("jk,jtkl,jl->tj", C, P, x0)
         else:
             X = w.trajectory(dt, size)
             C = np.broadcast_to(w.C[:, 0, 0], (w.J, w.N))
@@ -188,6 +196,7 @@ def simulate(
     seed: Optional[int],
     *,
     discretization: Optional[Discretization] = None,
+    edge_errors: Optional[ArrayLike] = None,
 ) -> dict[str, np.ndarray]:
     """Advance the augmented state, read the comparators, then quantize.
 
@@ -291,7 +300,34 @@ def simulate(
         raise ValueError(f"unknown simulation records: {', '.join(sorted(unknown))}")
     record_x, record_y, record_x_hat = (key in records for key in ("x", "y", "x_hat"))
     M_hat = 1 if af.C_hat is None else af.C_hat.shape[-2]
-    dz = af.discretize() if discretization is None else discretization
+    times = None
+    phase_indices = np.empty(0, dtype=np.int64)
+    durations = None
+    if edge_errors is not None:
+        if discretization is not None:
+            raise ValueError("edge errors cannot be combined with a prepared discretization")
+        if af._flicker:
+            raise ValueError("edge jitter with flicker noise is not supported")
+        bank, lookup = af._edge_discretizations(edge_errors)
+        period = lookup.size - 1
+        base_K = af.K
+        phase_indices = np.arange(size, dtype=np.int64) % period
+        if size > 1:
+            phase_indices[1] = period
+        frontend_phases = np.r_[np.arange(period) % base_K, 1 % base_K]
+        durations = np.array([bank[index].dt for index in lookup])
+        times = np.r_[0.0, np.cumsum(durations[phase_indices[1:]])]
+        dz = copy(bank[0])
+        for name in ("ABCD", "C", "B_u", "D_L", "noise_factor"):
+            if getattr(dz, name) is not None:
+                arrays = [
+                    getattr(bank[index], name)[:, phase : phase + 1]
+                    for index, phase in zip(lookup, frontend_phases)
+                ]
+                setattr(dz, name, np.concatenate(arrays, axis=1))
+        dz.K = period + 1
+    else:
+        dz = af.discretize() if discretization is None else discretization
     step_matrix = dz.ABCD
     N, M, L, N_x, K, J, dt, J_m = af.N, af.M, af.L, dz.N_x, dz.K, af.J, af.dt, dz.J_m
     N_xv = N_x + M
@@ -383,7 +419,7 @@ def simulate(
         # axis tells the recursion that no sampled input or noise is present.
         excitation = np.zeros((size if has_excitation else 0, N_xv, J))
         if has_excitation:
-            dz.precompute_excitation(excitation, np.random.default_rng(seed))
+            dz.precompute_excitation(excitation, np.random.default_rng(seed), phase_indices)
         xv0 = np.zeros((N_xv, J))
         xv0[:N_x] = dz.x0[np.arange(J) % dz.x0.shape[0]].T
         if x0 is not None:
@@ -411,8 +447,9 @@ def simulate(
         y_hat = np.zeros((size, M_hat, J))
         C_hat = af.C_hat if af.C_hat is not None else -np.eye(N)[None, None, -1:]
         D_hat = af.D_hat if af.D_hat is not None else np.zeros((1, 1, M_hat, M))
-        C_hat = np.ascontiguousarray(C_hat[:, np.arange(K) % C_hat.shape[1]])
-        D_hat = np.ascontiguousarray(D_hat[:, np.arange(K) % D_hat.shape[1]])
+        phases = np.arange(K) if edge_errors is None else frontend_phases
+        C_hat = np.ascontiguousarray(C_hat[:, phases % C_hat.shape[1]])
+        D_hat = np.ascontiguousarray(D_hat[:, phases % D_hat.shape[1]])
         if C_hat.shape[0] not in (1, J):
             raise ValueError(f"C_hat has {C_hat.shape[0]} batch members, the batch {J}")
         if D_hat.shape[0] not in (1, J):
@@ -438,7 +475,11 @@ def simulate(
             )
         )
         x_min, x_max = af.state_min, af.state_max
-        slew = np.broadcast_to(dt * af.slew_rate, (K, N))
+        slew = (
+            np.broadcast_to(dt * af.slew_rate, (K, N))
+            if durations is None
+            else durations[:, None] * af.slew_rate
+        )
         args = (
             step_matrix,
             step_matrix_hat,
@@ -455,6 +496,7 @@ def simulate(
             slew,
             levels,
             clip,
+            0 if edge_errors is None else period,
         )
         if engine == "numpy":
             _numpy_loop(*args)
@@ -481,11 +523,11 @@ def simulate(
     if "v" in records:
         out["v"] = v
     if "u" in records:
-        out["u"] = _input_record(af, size)
+        out["u"] = _input_record(af, size, times)
     if "y_hat" in records:
         out["y_hat"] = y_hat
     if "t" in records:
-        out["t"] = np.arange(size) * dt
+        out["t"] = np.arange(size) * dt if times is None else times
     if record_x:
         out["x"] = x.copy() if has_excitation else x
     if record_y:
@@ -511,6 +553,7 @@ def _numpy_loop(
     slew,
     levels,
     clip,
+    timing_period,
 ):
     """Reference simulation loop with batches ``(J, N_x + M, 1)``.
 
@@ -565,7 +608,7 @@ def _numpy_loop(
     zy_hat = np.zeros((J, N_hat + M_hat, 1))
 
     for i in range(size):
-        k = i % K
+        k = (K - 1 if i == 1 else i % timing_period) if timing_period else i % K
         if i:
             np.matmul(step_matrix[:, k], previous, out=current)
             np.matmul(step_matrix_hat[:, k], z_hatv, out=zy_hat)
@@ -632,6 +675,7 @@ def _block_loop(
     slew,
     levels,
     clip,
+    timing_period,
 ):
     """Run the :func:`_numpy_loop` recursion for up to ``W`` batch members.
 
@@ -714,7 +758,7 @@ def _block_loop(
             previous[r, j] = xv0[r, batch_start + j]
             current[r, j] = previous[r, j]
     for i in range(size):
-        k = i % K
+        k = (K - 1 if i == 1 else i % timing_period) if timing_period else i % K
         # 1. Form [z_i; y_i]. Edge 0 uses the supplied initial state/readout.
         if i:
             if packed and lanes == 1:
@@ -857,6 +901,7 @@ def _linear_loop(
     slew,
     levels,
     clip,
+    timing_period,
 ):
     """The numpy loop above, blocks of ``W`` batch members in parallel.
 
@@ -933,6 +978,7 @@ def _linear_loop(
             slew,
             levels,
             clip,
+            timing_period,
         )
     else:
         for b in _prange(block_count):
@@ -955,4 +1001,5 @@ def _linear_loop(
                 slew,
                 levels,
                 clip,
+                timing_period,
             )
