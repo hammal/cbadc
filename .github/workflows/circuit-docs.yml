@@ -13,7 +13,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            latexmk texlive-luatex texlive-pictures texlive-publishers texlive-science
+            latexmk texlive-latex-extra texlive-luatex texlive-pictures \
+            texlive-publishers texlive-science
 
       - name: Build circuit documentation
         run: make circuit-docs
