@@ -22,6 +22,9 @@ jobs:
   tutorials:
     needs: linting
     uses: ./.github/workflows/tutorials.yml
+  circuit-docs:
+    needs: linting
+    uses: ./.github/workflows/circuit-docs.yml
   ngspice:
     needs: linting
     uses: ./.github/workflows/ngspice.yml

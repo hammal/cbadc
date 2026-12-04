@@ -1,0 +1,350 @@
+% Draft model specification for the cbadc frontend implementations.
+% This document intentionally describes the implemented equations; it is not
+% yet intended to be a final publication manuscript.
+\documentclass[conference]{IEEEtran}
+
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage[european,siunitx,arrowmos,EFvoltages,smartlabels]{circuitikz}
+
+\newcommand{\vect}[1]{\bm{#1}}
+\newcommand{\mat}[1]{\bm{#1}}
+\newcommand{\dd}{\,\mathrm{d}}
+
+\title{State-Space and Circuit Realizations of Control-Bounded Frontends}
+\author{\IEEEauthorblockN{cbadc model specification draft}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document specifies the mathematical models implemented by the \texttt{cbadc}
+frontend simulator.  It describes the ideal clocked state-space frontend, its
+digital twin, and two physical realizations: a transconductor--capacitor
+(Gm-C) realization and an active-RC realization with finite-bandwidth
+operational amplifiers.  Particular attention is given to parameter mapping,
+one-sided noise-density conventions, correlated state-noise computation, and
+the conversion from continuous-time noise intensity to a discrete-time
+simulation covariance.  The document is a model specification rather than a
+user tutorial; all equations are intended to correspond directly to the
+implementation in the accompanying Python package.
+\end{abstract}
+
+\section{Scope and notation}
+
+The frontend is a continuous-time linear system driven by external inputs and
+clocked comparator decisions.  The ideal model is represented by the matrices
+\(\mat{A}\), \(\mat{B}\), \(\mat{C}\), and \(\mat{D}\).  There are \(N\)
+states, \(L\) external input channels, and \(M\) comparator channels.  The
+decision vector is denoted by \(\vect{v}\), and \(T_s\) is the clock period.
+
+The implementation supports two leading matrix axes.  A batch index permits
+parallel parameter sweeps or Monte Carlo samples, while a phase index permits
+periodic time-varying matrices.  Thus, for example,
+\(\mat{A}[j,k]\) is the state matrix for batch member \(j\) and clock phase
+\(k\).  A phase period of one denotes a time-invariant model.
+
+\section{Ideal frontend}
+
+The continuous-time frontend is
+\begin{align}
+ \dot{\vect{x}}(t) &= \mat{A}\vect{x}(t) +
+ \mat{B}\begin{bmatrix}\vect{u}(t)\\\vect{v}(t)\end{bmatrix},
+ \\
+ \vect{y}(t) &= \mat{C}\vect{x}(t) +
+ \mat{D}\begin{bmatrix}\vect{u}(t)\\\vect{v}(t)\end{bmatrix},
+ \label{eq:frontend}
+\end{align}
+where \(\vect{u}\) is the external input and \(\vect{y}\) is sampled by the
+comparator.  At a clock edge,
+\begin{equation}
+ \vect{v}[i] = Q\!\left(\vect{y}(iT_s) + \vect{e}_y[i]
+ + \vect{o}_y\right),
+ \label{eq:quantizer}
+\end{equation}
+where \(Q\) is a per-channel quantizer, \(\vect{e}_y\) is optional
+input-referred comparator noise, and \(\vect{o}_y\) is an optional comparator
+offset.  Binary decisions are represented as \(-1\) and \(+1\); multilevel
+quantizers use the corresponding normalized code values.
+
+In \texttt{cbadc}, set \texttt{af.comparator\_input\_offset} to a scalar
+or an \(M\)-element vector; the default is zero.  For example,
+\begin{equation*}
+ \texttt{af.comparator\_input\_offset = [0.01, -0.02, 0.0]}
+\end{equation*}
+sets three constant offsets in the same units as the comparator input.  A
+positive offset is added to the input, so a binary comparator's effective
+threshold for the noise-free signal is \(-o_y\).  This offset is shared across
+batch members and phases, is copied into both circuit realizations, and does
+not alter the frontend's \(\mat{A},\mat{B},\mat{C},\mat{D}\) matrices.
+During discretization it is represented by a constant auxiliary state feeding
+the comparator readout.  The recorded comparator input includes this offset.
+
+DAC waveforms are state-space sources in their own right.  The decision vector
+therefore enters Eq.~\eqref{eq:frontend} through \(\mat{B}\), with the DAC
+amplitude, delay, and pulse width represented by the source connected to each
+decision channel.  This makes delayed and windowed-return-to-zero DACs part of
+the same linear continuous-time model.
+
+\section{Digital twin}
+
+The digital twin replays only the decision-driven part of the frontend:
+\begin{equation}
+ \dot{\hat{\vect{x}}}(t) = \mat{A}\hat{\vect{x}}(t)
+ + \mat{B}_v\vect{v}(t),
+ \label{eq:twin}
+\end{equation}
+where \(\mat{B}_v\) denotes the decision columns of \(\mat{B}\).  With zero
+initial conditions and linear superposition, the physical state can be written
+as
+\begin{equation}
+ \vect{x}(t) = \vect{x}_u(t) + \hat{\vect{x}}(t),
+\end{equation}
+where \(\vect{x}_u\) is the response due to the external input and any other
+input-only excitation.  A readout matrix \(\mat{C}_{\rm hat}\) and direct term
+\(\mat{D}_{\rm hat}\) produce the reported twin quantity
+\begin{equation}
+ \vect{y}_{\rm hat} = \mat{C}_{\rm hat}\hat{\vect{x}}
+ + \mat{D}_{\rm hat}\vect{v}.
+ \label{eq:twin-readout}
+\end{equation}
+The default state readout estimates a selected input-only state with the
+bounded frontend state acting as the reconstruction error.  Delta--sigma
+constructors may instead select the comparator readout, including direct
+decision feedthrough.
+
+\section{Clock-to-clock discretization}
+
+Between clock edges the linear model is integrated exactly for a zero-order
+held decision and for every state-space waveform included in the model.  In
+augmented form, one simulation step can be written as
+\begin{equation}
+ \begin{bmatrix}\vect{z}[i]\\\vect{y}[i]\end{bmatrix}
+ = \mat{ABCD}[k]
+ \begin{bmatrix}\vect{z}[i-1]\\\vect{v}[i-1]\end{bmatrix}
+ + \vect{r}[i],
+ \label{eq:step}
+\end{equation}
+where \(\vect{z}\) includes the frontend and any augmented source or DAC
+states.  The phase index is \(k=i\bmod K\).  State noise is sampled as a
+per-step excitation after its continuous-time covariance has been integrated;
+it is not added as an independent voltage directly to each recorded state.
+
+\section{Gm-C realization}
+
+\begin{figure}[t]
+ \centering
+ \begin{tikzpicture}[circuitikz, scale=0.68, transform shape, font=\footnotesize]
+  \ctikzset{bipoles/length=0.85cm}
+  \draw (0,2) to[cisourceAM] (0,0) node[ground]{}
+    node[below=7pt] {$-G_{A,nj}x_j$};
+  \draw (2.4,2) to[cisourceAM] (2.4,0) node[ground]{}
+    node[below=7pt] {$-G_{A,nk}x_k$};
+  \draw (4.8,2) to[cisourceAM] (4.8,0) node[ground]{}
+    node[below=7pt] {$-G_{B,nq}w_q$};
+  \node at (1.2,1.0) {$\cdots$};
+  \node at (3.6,1.0) {$\cdots$};
+  \draw (0,2) -- (2.4,2) node[circ]{} -- (4.8,2) node[circ]{}
+    -- (7,2) node[circ]{} -- (9.2,2);
+  \draw (7,2) to[R, l_=$R_{o,n}$] (7,0) node[ground]{};
+  \draw (9.2,2) to[C, l_=$C_{\mathrm{tot},n}$, v^=$x_n$]
+    (9.2,0) node[ground]{};
+ \end{tikzpicture}
+ \caption{Differential-equivalent Gm-C state node. Each dependent source
+ represents a modeled transconductor; ellipses indicate additional sources.
+ The signed downward currents are the negatives of their injected currents.
+ Here \(w_q\) is an input or a DAC waveform.
+ The voltage arrow references \(x_n\) to ground. \(C_{\rm tot}=C_{\rm int}+C_p\);
+ \(R_o\) may be infinite.}
+ \label{fig:gmc}
+\end{figure}
+
+The Gm-C model retains the \(N\) frontend states as capacitor voltages.  Let
+\(C_{\rm int}\) be the actual integration capacitance, \(C_p\) the parasitic
+capacitance, and
+\begin{equation}
+ C_{\rm tot}=C_{\rm int}+C_p.
+ \label{eq:ctot}
+\end{equation}
+The nominal design capacitance \(C_{\rm design}\) sizes the transconductors:
+\begin{align}
+ \mat{G}_A &= C_{\rm design}\mat{A}, &
+ \mat{G}_B &= C_{\rm design}\mat{B},
+ \label{eq:gmc-gm}
+\end{align}
+where multiplication by capacitance is row-wise.  The realized matrices are
+\begin{align}
+ \mat{A}_{\rm GmC} &= \frac{\mat{G}_A}{C_{\rm tot}}
+ - \operatorname{diag}\!\left(\frac{1}{R_oC_{\rm tot}}\right),\\
+ \mat{B}_{\rm GmC} &= \frac{\mat{G}_B}{C_{\rm tot}}.
+ \label{eq:gmc-realization}
+\end{align}
+All divisions in Eq.~\eqref{eq:gmc-realization} are row-wise.  Consequently,
+varying the actual capacitance while keeping \(C_{\rm design}\) fixed models
+capacitor mismatch without silently resizing the transconductors.
+In Fig.~\ref{fig:gmc}, \(\vect{w}=[\vect{u};\vect{v}]\), where the decision
+entries denote the actual DAC waveforms. The total injected current is
+\(i_{\mathrm{gm},n}=(\mat{G}_A\vect{x}+\mat{G}_B\vect{w})_n\). Each nonzero
+matrix entry represents an independent modeled transconductor, including for
+the purpose of thermal-noise calculation.
+
+\section{Active-RC realization}
+
+\begin{figure}[t]
+ \centering
+ \begin{tikzpicture}[circuitikz, scale=0.70, transform shape, font=\footnotesize]
+  \ctikzset{bipoles/length=0.80cm}
+  \draw (-1.9,1.8) to[V, v_=$u_\ell$] (-1.9,0) node[ground]{};
+  \draw (-1.9,1.8) to[R, l=$R_{B,n\ell}$] (0,1.8);
+  \draw (-3.6,3.1) node[ocirc]{} to[R, l=$R_{A,nj}$] (0,3.1)
+    -- (0,1.8);
+  \draw (-3.6,3.1) to[open, v_=$x_j$] (-3.6,0) node[ground]{};
+  \draw (-4.6,4.2) node[ocirc]{} to[R, l=$R_{A,nk}$] (0,4.2)
+    -- (0,3.1);
+  \node at (-1.0,3.65) {$\vdots$};
+  \draw (-4.6,4.2) to[open, v_=$x_k$] (-4.6,0) node[ground]{};
+  \draw (0,1.8) to[open, v^=$s_n$] (0,0) node[ground]{};
+  \draw (0,3.1) node[circ]{};
+  \draw (0,4.2) node[circ]{} -- (0,5.3) to[C, l=$C_{\mathrm{tot},n}$] (3.6,5.3)
+    -- (3.6,1.8) node[circ]{};
+  \draw (2,1.8) to[cisourceAM] (2,0) node[ground]{}
+    node[below=7pt] {$g_{m,n}s_n$};
+  \draw (2,1.8) -- (3.6,1.8) -- (5.2,1.8);
+  \draw (3.6,1.8) to[R, l_=$R_{o,n}$] (3.6,0) node[ground]{};
+  \draw (5.2,1.8) to[C, l_=$C_{o,n}$, v^=$x_n$] (5.2,0) node[ground]{};
+ \end{tikzpicture}
+ \caption{Differential-equivalent Active-RC integrator and op-amp macromodel.
+ The voltage arrows define \(s_n\), \(x_n\), \(x_j\), and \(x_k\) relative to
+ the grounded differential reference. The source
+ represents one externally driven input; the open terminals connect to
+ other stage outputs, with arbitrary indices \(j\) and \(k\); the ellipsis
+ indicates possible additional branches. The dependent
+ current is controlled by \(s_n\).}
+ \label{fig:active-rc}
+\end{figure}
+
+The active-RC model adds one summing-node state per ideal integrator.  Define
+\begin{equation}
+ \vect{z}=\begin{bmatrix}\vect{x}\\\vect{s}\end{bmatrix},
+\end{equation}
+where \(\vect{x}\) contains differential output voltages and \(\vect{s}\)
+contains differential inverting summing-node voltages.  The design
+conductances and differential-equivalent resistors are
+\begin{align}
+ \mat{G}_A &= C_{\rm design}\mat{A}, &
+ \mat{G}_B &= C_{\rm design}\mat{B},\\
+ R_A &= |\mat{G}_A|^{-1}, & R_B &= |\mat{G}_B|^{-1}.
+ \label{eq:arc-components}
+\end{align}
+Zero conductance entries correspond to infinite resistance.
+Figure~\ref{fig:active-rc} shows one input and two interstage branches; DAC
+and other branches are analogous.  For each branch, the differential wire
+polarity is selected to implement the desired coefficient sign, and is not
+depicted explicitly in this equivalent circuit. Interstage resistors also
+load their driving outputs, an effect included in the node equations.
+
+For each integrator, the op-amp parameters may be specified directly by
+\(g_m\), \(R_o\), and \(C_o\), or by DC gain and gain-bandwidth product:
+\begin{equation}
+ R_o=\frac{A_{\rm DC}}{g_m},\qquad
+ C_o=\frac{g_m}{2\pi\,\mathrm{GBWP}}.
+ \label{eq:opamp-resolution}
+\end{equation}
+The physical equations have the descriptor form
+\begin{equation}
+ \mat{M}\dot{\vect{z}} = \mat{H}\vect{z}
+ + \mat{U}\begin{bmatrix}\vect{u}\\\vect{v}\end{bmatrix},
+ \label{eq:descriptor}
+\end{equation}
+with \(\mat{A}_{\rm ActiveRC}=\mat{M}^{-1}\mat{H}\) and
+\(\mat{B}_{\rm ActiveRC}=\mat{M}^{-1}\mat{U}\).  For diagonal component
+matrices, the physical node equations are
+\begin{align}
+ (C_o+C_{\rm tot})\dot{x}-C_{\rm tot}\dot{s}
+ &= -(R_o^{-1}+g_{\rm out})x-(G_A^T+g_m I)s,\\
+ C_{\rm tot}(\dot{s}-\dot{x})
+ &= -G_Ax-G_B[u;v]-g_{\rm in}s.
+ \label{eq:arc-node}
+\end{align}
+The additional states are retained in the simulator, while comparator and twin
+readouts select the first \(N\) output states.
+
+\section{Noise model}
+
+The package uses one-sided amplitude densities for component specifications and
+two-sided continuous-time intensities for state-space propagation.  For a
+resistor and a transconductor, respectively,
+\begin{align}
+ d_R^2 &= 4k_BT R,\\
+ d_{\rm OTA}^2 &= \frac{4k_BT\gamma}{g_m}.
+ \label{eq:component-noise}
+\end{align}
+An input-referred density \(d\) is converted to a diagonal state intensity by
+\begin{equation}
+ \mat{Q}_{\rm state}=\operatorname{diag}\!\left(\frac{d_1^2}{2},\ldots,
+ \frac{d_N^2}{2}\right).
+ \label{eq:state-intensity}
+\end{equation}
+The factor of two converts a one-sided density to the two-sided convention
+used by the continuous-time covariance equation.
+
+For Gm-C, independent transconductor and finite-output-resistance noise is
+referred through the capacitor.  The resulting intensity is diagonal for the
+independent branch model and is added to any inherited frontend state noise.
+
+For Active-RC, resistor noise is first assembled as a nodal current-intensity
+matrix.  A resistor shared by two nodes contributes correlated currents with
+opposite incidence signs.  Op-amp voltage noise contributes an output current
+\(g_me_n\), while op-amp current noise is injected at the summing node.  If
+\(\mat{S}_z\) is the resulting two-sided nodal current intensity, then
+\begin{equation}
+ \mat{Q}_z=\mat{M}^{-1}\mat{S}_z\mat{M}^{-T}.
+ \label{eq:arc-noise}
+\end{equation}
+Equation~\eqref{eq:arc-noise} generally produces correlated noise between
+output and summing-node states.  The op-amp output resistance is an active
+macromodel parameter; it is not counted as an additional external Johnson-noise
+resistor.  The distinction between independent input voltage and current noise
+follows the standard op-amp noise model~\cite{analog_mt047}.
+
+Comparator noise is modeled separately as input-referred decision noise.  An
+RMS value per decision adds
+\begin{equation}
+ \mat{Q}_y \mathrel{+}=\operatorname{diag}(e_{y,1}^2,\ldots,e_{y,M}^2)
+ \label{eq:comparator-noise}
+\end{equation}
+to the comparator covariance.  Flicker noise is generated by filtering white
+state-derivative samples with a fractional-power filter and is therefore
+separate from the white covariance matrices above.
+
+\section{Discrete process-noise covariance}
+
+For a continuous-time state model with intensity \(\mat{Q}\), the exact
+per-clock covariance is
+\begin{equation}
+ \mat{Q}_d=\int_0^{T_s}e^{\mat{A}\tau}\mat{Q}
+ e^{\mat{A}^{T}\tau}\dd\tau.
+ \label{eq:qd}
+\end{equation}
+The implementation evaluates this integral with a Van Loan matrix-exponential
+construction~\cite{van_loan1978}, with subdivision available for stiff systems.  A positive
+semidefinite factor \(\mat{F}\) satisfying
+\(\mat{F}\mat{F}^{T}=\mat{Q}_d\) is then multiplied by independent standard
+normal samples to produce the per-step excitation.
+
+\section{Validation and implementation correspondence}
+
+The equations in this note correspond to the classes \texttt{Frontend},
+\texttt{Discretization}, \texttt{GmC}, and \texttt{ActiveRC}.  The ideal and
+realized models are tested both against analytical state-space identities and
+against ngspice netlists.  In particular, the active-RC validation checks the
+physical resistor inventory and the independently generated resistor-noise
+spectrum.  Future revisions of this document should add numerical examples
+and a table mapping every public parameter to its equation and
+units.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}
