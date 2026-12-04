@@ -2823,6 +2823,7 @@ class Discretization:
         # 4. A zero C and D comparator row means no decision at that phase.
         # Its output row must copy the previous decision instead.
         quiet = (np.abs(model.C).sum(-1) + np.abs(model.D).sum(-1) == 0.0)[..., None]
+        self._quiet = quiet[..., 0]
         self.C = np.zeros((J_m, K, M, N_x))
         self.C[..., :N_P] = np.where(quiet, 0.0, full.C[..., persistent])
         self.D_L = np.broadcast_to(
@@ -2952,6 +2953,7 @@ class Discretization:
             "B_aug_u",
             "noise_factor",
             "B_flicker",
+            "_quiet",
         ):
             value = getattr(self, name)
             if value is not None and value.shape[0] != 1:
@@ -3183,13 +3185,22 @@ class Discretization:
                 excitation[k::K, N_x:] += np.einsum(
                     "jab,ibj->iaj", C, excitation[k::K, :N_x]
                 )
-        # Comparator noise G n[i] completes e_y at every edge.
+        # Comparator noise applies only to actual decisions after initialization.
         if af.output_covariance is not None:
-            excitation[:, N_x:] += np.einsum(
+            noise = np.einsum(
                 "mk,ikj->imj",
                 positive_semidefinite(af.output_covariance),
                 rng.normal(size=(size, M, J)),
             )
+            if self._quiet.any():
+                for k in range(K):
+                    rows = slice(k or K, size, K)  # retain step-zero behavior
+                    quiet = self._quiet[:, k]
+                    if quiet.all():
+                        noise[rows] = 0
+                    elif quiet.any():
+                        noise[rows] *= (~quiet.T)[None, ...]
+            excitation[:, N_x:] += noise
 
     def __str__(self) -> str:
         """Summarize state dimensions and numerical diagnostics."""
