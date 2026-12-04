@@ -8,6 +8,39 @@ from cbadc.frontend import Frontend
 from cbadc.noise import k_B
 
 
+def _assert_resistor_kcl(rc, af, j=0, k=0):
+    """Stamp each passive branch independently, then check nodal KCL."""
+    N = af.N
+    M, H = np.zeros((2, 2 * N, 2 * N))
+    U = np.zeros((2 * N, af.L + af.M))
+
+    def component(name, n):
+        value = getattr(rc, name)
+        return value[j % value.shape[0], k % value.shape[1], n]
+
+    for n in range(N):
+        b = np.eye(2 * N)[n] - np.eye(2 * N)[N + n]
+        M += component("Ctot", n) * np.outer(b, b)
+        M[n, n] += component("Co", n)
+        H[n, n] -= 1 / component("Ro", n)
+        H[n, N + n] -= component("gm", n)
+        for col, coefficient in enumerate(
+            af.A[j % af.A.shape[0], k % af.A.shape[1], n]
+        ):
+            g = component("C_design", n) * abs(coefficient)
+            b = np.eye(2 * N)[N + n] + np.sign(coefficient) * np.eye(2 * N)[col]
+            H -= g * np.outer(b, b)
+        for col, coefficient in enumerate(
+            af.B[j % af.B.shape[0], k % af.B.shape[1], n]
+        ):
+            H[N + n, N + n] -= component("C_design", n) * abs(coefficient)
+            U[N + n, col] -= component("C_design", n) * coefficient
+    np.testing.assert_allclose(rc.capacitance_matrix[j, k], M)
+    # Tiny conductances coexist with a much larger gm in high-gain cases.
+    np.testing.assert_allclose(M @ rc.A[j, k], H, rtol=2e-7, atol=1e-18)
+    np.testing.assert_allclose(M @ rc.B[j, k], U, rtol=2e-7, atol=1e-18)
+
+
 def test_gmc_realization_and_single_conversion():
     """Fixed transconductances survive added capacitance and output leakage."""
     af = Frontend(
@@ -164,17 +197,10 @@ def test_active_rc_two_pole_equations_and_frontend_settings():
         omega_u=[5.0, 6.0],
         thermal_noise=False,
     )
-    wt = (rc.gm / rc.Co)[0, 0]
+    _assert_resistor_kcl(rc, af)
+    np.testing.assert_allclose(rc.R_A[0, 0], [[2.5e11, 5e11], [np.inf, 1 / 9e-12]])
     np.testing.assert_allclose(
-        rc.A[0, 0, :2, :2], -np.diag(rc.omega_u / rc.DC_gain[0, 0])
-    )
-    np.testing.assert_allclose(rc.A[0, 0, :2, 2:], np.diag(rc.omega_u))
-    np.testing.assert_allclose(
-        rc.A[0, 0, 2:, :2], wt[:, None] / rc.omega_u[:, None] * af.A[0, 0]
-    )
-    np.testing.assert_allclose(rc.A[0, 0, 2:, 2:], -np.diag(wt))
-    np.testing.assert_allclose(
-        rc.B[0, 0, 2:], wt[:, None] / rc.omega_u[:, None] * af.B[0, 0]
+        rc.R_B[0, 0], [[5e11, 5e11, np.inf], [np.inf, np.inf, 1 / 6e-12]]
     )
     np.testing.assert_array_equal(rc.C[0, 0, :, :2], af.C[0, 0])
     np.testing.assert_array_equal(rc.C_hat[0, 0, :, :2], af.C_hat[0, 0])
@@ -201,31 +227,35 @@ def test_active_rc_low_frequency_limit_and_netlist():
     _, realized = rc.transfer_function(jw, input_index=0)
     np.testing.assert_allclose(realized, ideal, rtol=1e-4)
     netlist = rc.netlist(2)
-    assert "Cx0 x0 0 2e-12" in netlist
-    assert "Cop0 x1 0 1e-14" in netlist
-    assert "Rleak0 x0 0" in netlist
-    assert "Rop0 x1 0 1000.0" in netlist
-    assert "Gxp0 0 x0 x1 0" in netlist
-    assert "Gax0_0 0 x1 x0 0" in netlist
+    assert "Cint0p o0p s0p 4e-12" in netlist
+    assert "Cop0p o0p 0 2e-14" in netlist
+    assert "Rop0p o0p 0 500000000.0 noisy=0" in netlist
+    assert "Ra0_0p o0p s0p 125000000000.0" in netlist
+    assert "Rb0_0p u0m s0p 250000000000.0" in netlist
+    assert "Rb0_1p d0p s0p 250000000000.0" in netlist
+    assert not any(
+        line.startswith(("Gax", "Gu", "Gd", "Gxp")) for line in netlist.splitlines()
+    )
     assert "wrdata tran.dat v(x0) v(x1) v(v0)" in netlist
 
 
-def test_active_rc_infinite_ro_removes_only_integrator_leak():
-    """A one-stage integrator keeps its finite op-amp pole when ``Ro=inf``."""
+def test_active_rc_infinite_ro_removes_only_output_conductance():
+    """Infinite gain retains the op-amp capacitance and resistor loading."""
     af = Frontend([[0.0]], [[1.0, -1.0]], [[1.0]], dt=0.1)
     gm, Co, omega_u = 1e-3, 1e-12, 2.0
     common = dict(Cint=2e-12, gm=gm, Co=Co, omega_u=omega_u)
     finite = ActiveRC(af, Ro=1e6, **common)
     infinite = ActiveRC(af, Ro=np.inf, **common)
 
-    np.testing.assert_allclose(finite.A[0, 0, 0, 0], -omega_u / (gm * 1e6))
-    np.testing.assert_allclose(infinite.A[0, 0, 0, 0], 0.0, atol=0, rtol=0)
-    np.testing.assert_array_equal(infinite.A[0, 0, 1], finite.A[0, 0, 1])
-    np.testing.assert_allclose(
-        np.sort(np.linalg.eigvals(infinite.A[0, 0])), [-gm / Co, 0.0]
-    )
-    assert "Rleak0 x0 0" in finite.netlist(2)
-    assert "Rleak0" not in infinite.netlist(2)
+    _assert_resistor_kcl(finite, af)
+    _assert_resistor_kcl(infinite, af)
+    # Open-loop infinite gain does not remove the two input resistors.
+    poles = np.sort(np.real(np.linalg.eigvals(infinite.A[0, 0])))
+    assert poles[0] < 0
+    assert poles[1] == pytest.approx(0, abs=1e-8)
+    assert "Rop0p" in finite.netlist(2)
+    assert "Rop0p" not in infinite.netlist(2)
+    np.testing.assert_array_equal(finite.R_B, infinite.R_B)
 
 
 def test_active_rc_fixed_resistor_with_capacitance_mismatch():
@@ -247,25 +277,36 @@ def test_active_rc_fixed_resistor_with_capacitance_mismatch():
     )
     assert (actual.J, actual.K) == (3, 1)
     np.testing.assert_allclose(actual.R_int, np.broadcast_to(nominal.R_int, (3, 1, 1)))
-    rate = 1 / (actual.R_int * actual.Ctot)
-    np.testing.assert_allclose(actual.A[:, :, 0, 1], rate[:, :, 0])
-    np.testing.assert_allclose(
-        actual.A[:, :, 0, 0], -rate[:, :, 0] / actual.DC_gain[:, :, 0]
-    )
-    assert rate[0, 0, 0] > rate[1, 0, 0] > rate[2, 0, 0]
+    for j in range(actual.J):
+        _assert_resistor_kcl(actual, af, j)
     np.testing.assert_array_equal(
-        actual.A[:, :, 1:, :1], np.broadcast_to(nominal.A[:, :, 1:, :1], (3, 1, 1, 1))
+        actual.R_A, np.broadcast_to(nominal.R_A, actual.R_A.shape)
     )
-    np.testing.assert_array_equal(actual.B, np.broadcast_to(nominal.B, actual.B.shape))
+    np.testing.assert_array_equal(
+        actual.R_B, np.broadcast_to(nominal.R_B, actual.R_B.shape)
+    )
+    assert not np.array_equal(actual.A[0], actual.A[2])
     selected = actual[2]
-    for name in ("Cint", "Cp", "C_design", "Ctot", "R_int", "DC_gain"):
+    for name in (
+        "Cint",
+        "Cp",
+        "C_design",
+        "Ctot",
+        "R_int",
+        "DC_gain",
+        "R_A",
+        "R_B",
+        "G_A",
+        "G_B",
+        "capacitance_matrix",
+    ):
         original = getattr(actual, name)
         np.testing.assert_array_equal(
             getattr(selected, name)[0], original[2 % len(original)]
         )
     netlist = selected.netlist(2)
-    assert f"Cx0 x0 0 {float(actual.Ctot[2, 0, 0])!r}" in netlist
-    assert f"Gxp0 0 x0 x1 0 {float(1 / actual.R_int[2, 0, 0])!r}" in netlist
+    assert f"Cint0p o0p s0p {float(2 * actual.Cint[2, 0, 0])!r}" in netlist
+    assert f"Cp0p o0p s0p {float(2 * actual.Cp[2, 0, 0])!r}" in netlist
 
 
 def test_active_rc_batched_clock_phases_keep_matching_capacitances():
@@ -283,7 +324,9 @@ def test_active_rc_batched_clock_phases_keep_matching_capacitances():
         omega_u=2.0,
     )
     assert (rc.J, rc.K) == (2, 2)
-    np.testing.assert_allclose(rc.A[:, :, 0, 1], 2e-12 / rc.Ctot[:, :, 0] * 2)
+    for j in range(rc.J):
+        for k in range(rc.K):
+            _assert_resistor_kcl(rc, af, j, k)
     member = rc[1]
     np.testing.assert_array_equal(member.Cint[0], rc.Cint[1])
     np.testing.assert_array_equal(member.A[0], rc.A[1])
@@ -311,8 +354,9 @@ def test_active_rc_preserves_batch_and_phase_matrices():
     rc = ActiveRC(af, Cint=1e-12, gm=1e-3, Ro=1e6, Co=1e-12)
     assert (rc.J, rc.K, rc.N) == (2, 2, 2)
     np.testing.assert_allclose(rc.omega_u, [4.0])
-    np.testing.assert_allclose(rc.A[:, :, 1, 0], 250_000_000 * A[:, :, 0, 0])
-    np.testing.assert_allclose(rc.B[:, :, 1], 250_000_000 * B[:, :, 0])
+    for j in range(rc.J):
+        for k in range(rc.K):
+            _assert_resistor_kcl(rc, af, j, k)
     np.testing.assert_array_equal(rc[1].A[0], rc.A[1])
 
 
@@ -336,6 +380,11 @@ def _assert_active_rc_equivalent(actual, expected):
         "DC_gain",
         "GBWP",
         "R_int",
+        "R_A",
+        "R_B",
+        "G_A",
+        "G_B",
+        "capacitance_matrix",
         "opamp_voltage_noise",
         "opamp_current_noise",
         "state_covariance",
@@ -552,8 +601,8 @@ def test_gmc_thermal_noise_uses_fixed_gm_and_actual_capacitance():
         GmC(af, thermal_noise=True, v_n=1e-9)
 
 
-def test_active_rc_thermal_and_opamp_noise_enter_different_states():
-    """R_int and input current drive x; input voltage drives the pole p."""
+def test_active_rc_thermal_and_opamp_noise_follow_physical_nodes():
+    """Resistor noise is shared by its terminals, then mapped through C."""
     af = Frontend([[-2.0]], [[1.0, -1.0]], [[1.0]], dt=0.01)
     rc = ActiveRC(
         af,
@@ -567,15 +616,23 @@ def test_active_rc_thermal_and_opamp_noise_enter_different_states():
         opamp_voltage_noise=np.array([[2e-9], [3e-9]]),
         opamp_current_noise=4e-12,
     )
-    omega_t = rc.gm / rc.Co
-    expected_x = (4 * k_B * 300 / rc.R_int + (4e-12) ** 2) / (2 * rc.Ctot**2)
-    expected_p = (omega_t * rc.opamp_voltage_noise) ** 2 / 2
-    np.testing.assert_allclose(rc.state_covariance[..., 0, 0], expected_x[..., 0])
-    np.testing.assert_allclose(rc.state_covariance[..., 1, 1], expected_p[..., 0])
-    np.testing.assert_array_equal(rc.state_covariance[..., 0, 1], 0)
+    for j in range(2):
+        # A self-feedback resistor (4e-12 S) and two input resistors
+        # (2e-12 S each), rather than one reference R_int.
+        expected = 2 * k_B * 300 * np.array([[4e-12, -4e-12], [-4e-12, 8e-12]])
+        expected[0, 0] += (1e-3 * (2e-9, 3e-9)[j]) ** 2 / 2
+        expected[1, 1] += (4e-12) ** 2 / 2
+        M = rc.capacitance_matrix[j, 0]
+        np.testing.assert_allclose(
+            M @ rc.state_covariance[j, 0] @ M.T, expected, rtol=1e-12, atol=1e-37
+        )
+    assert np.all(rc.state_covariance[..., 0, 1] != 0)
     np.testing.assert_array_equal(rc[1].state_covariance[0], rc.state_covariance[1])
-    assert "Bwn0" in rc[0].netlist(2)
-    assert "Bwn1" in rc[0].netlist(2)
+    assert "Vna0_0p" in rc[0].netlist(2)
+    assert "Vnb0_0p" in rc[0].netlist(2)
+    assert "Vniin0" in rc[0].netlist(2)
+    assert "Vnen0" in rc[0].netlist(2)
+    assert "Bwn" not in rc[0].netlist(2)
     np.testing.assert_array_equal(
         ActiveRC(af, 2e-12, 1e-3, 1e6, 1e-12).state_covariance,
         ActiveRC(af, 2e-12, 1e-3, 1e6, 1e-12, thermal_noise=True).state_covariance,

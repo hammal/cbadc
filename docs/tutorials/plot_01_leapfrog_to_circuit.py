@@ -32,8 +32,9 @@ Cint = 2e-12
 gmc = GmC(ideal, Cint=Cint, Ro=1e6)
 
 # %%
-# Active-RC adds one op-amp pole per integrator. R_int is sized from Cint;
-# the op-amp's input noise densities require separate characterization.
+# Active-RC connects stages, inputs and DACs through physical resistors sized
+# from C_design and the ideal coefficients (inspect R_A and R_B). Every branch
+# contributes Johnson noise; op-amp input noise needs separate characterization.
 gm = 1e-3
 rc = ActiveRC(
     ideal,

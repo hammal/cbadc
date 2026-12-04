@@ -388,10 +388,15 @@ class GmC(Frontend):
         # F (N,N), G (M,M) are noise factors, not covariance matrices:
         # F @ F.T = state_covariance[0,0]; G @ G.T = output_covariance.
         # Factor with Cholesky or, for semidefinite matrices, eigenvectors.
+        # ActiveRC emits its circuit noise per physical branch. Only inherited
+        # state noise then needs this aggregate source path.
+        state_covariance = getattr(
+            self, "_netlist_state_covariance", self.state_covariance
+        )
         F = (
             None
-            if self.state_covariance is None
-            else positive_semidefinite(self.state_covariance[0, 0])
+            if state_covariance is None
+            else positive_semidefinite(state_covariance[0, 0])
         )
         G = (
             None
@@ -587,40 +592,56 @@ class GmC(Frontend):
 
 
 class ActiveRC(Frontend):
-    """Realize each ideal integrator with a fixed resistor and actual capacitor.
+    """Realize integrators with resistor connections and finite-gain op-amps.
 
-    The first ``N`` states are the original output voltages ``x``; the next
-    ``N`` are internal op-amp voltages ``p``. With
-    ``Ctot = Cint + Cp``, ``R_int = 1/(omega_u*C_design)``,
-    ``omega = 1/(R_int*Ctot)``, ``omega_t = gm/Co`` and ``A0 = gm*Ro``::
+    The first ``N`` states are differential output voltages ``x``; the next
+    ``N`` are differential inverting summing-node voltages ``s``. A feedback
+    capacitor ``Ctot = Cint + Cp`` connects each output to its summing node.
+    Each op-amp has output capacitance ``Co``, output resistance ``Ro`` and
+    output current ``-gm*s``. Input, DAC, self-feedback and interstage
+    coefficients are implemented exclusively by resistors. Define::
 
-        dx/dt = omega*p - (omega/A0)*x
-        dp/dt = omega_t*((A*x + B*[u; v])/omega_u - p)
+        G_A = C_design[..., :, None] * A_ideal
+        G_B = C_design[..., :, None] * B_ideal
+        g_in  = sum(abs(G_A), axis=-1) + sum(abs(G_B), axis=-1)
+        g_out = sum(abs(G_A), axis=-2)
 
-    Each division is row-wise. ``C_design`` defaults to ``Cint`` and ``Cp``
-    to zero, giving the original model. Fix ``C_design`` at nominal
-    ``Cint + Cp`` while varying the actual components to model mismatch.
-    The comparator and twin read the first ``N`` states. An already realized
-    frontend cannot be wrapped again. ``Ro = inf`` removes the integrator
-    leak while retaining the finite op-amp pole at ``-omega_t``.
+    Their magnitudes set conductances; differential wire polarity supplies
+    the sign. ``R_A = 1/abs(G_A)`` and ``R_B = 1/abs(G_B)`` expose the
+    differential-equivalent resistances, with ``inf`` for absent branches.
+    With diagonal component matrices, the physical node equations are::
+
+        (Co+Ctot)*dx/dt - Ctot*ds/dt =
+            -(1/Ro+g_out)*x - (G_A.T+gm)*s
+        Ctot*(ds/dt-dx/dt) = -G_A*x - G_B*[u; v] - g_in*s
+
+    Solving ``capacitance_matrix * dz/dt = H*z + U*[u; v]`` includes
+    resistor loading of the driving op-amps. In the ideal op-amp limit,
+    ``s -> 0`` and ``dx/dt = (C_design/Ctot)*(A_ideal*x+B_ideal*[u; v])``.
+    ``C_design`` defaults to ``Cint``; fix it at nominal ``Cint + Cp`` while
+    varying the actual components to model mismatch. Comparator and twin
+    readouts use the first ``N`` states. An already realized frontend cannot
+    be wrapped again. ``Ro = inf`` removes the intrinsic output conductance,
+    while resistor loading and finite bandwidth remain.
 
     Specify the op-amp through physical ``gm, Ro, Co`` or through linear
     ``DC_gain`` (V/V) and ``GBWP`` (Hz). The specifications resolve to
     ``Ro = DC_gain/gm`` and ``Co = gm/(2*pi*GBWP)``. When either specification
     is supplied, omitting ``gm`` uses a reference value of ``1e-3`` S. This
     is a parameterization choice, not a device-sizing recommendation.
+    At fixed gain and bandwidth, ``gm`` still sets the output impedance and
+    therefore the response under resistor loading.
 
-    With thermal noise enabled, the physical integration resistor contributes
-    an independent current with one-sided PSD ``4*k_B*T/R_int`` at each
-    integrator capacitor. Optional input-referred op-amp voltage noise ``e_n``
-    perturbs the internal pole's target; input current noise ``i_n`` injects
-    current into the integration capacitor. Thus the extra state derivatives are
-    ``dx/dt += (i_R + i_n)/Ctot`` and ``dp/dt += omega_t*e_n``. The densities
-    are one-sided, while ``state_covariance`` stores two-sided intensity:
-    ``Q_xx = (4*k_B*T/R_int + i_n**2)/(2*Ctot**2)`` and
-    ``Q_pp = (omega_t*e_n)**2/2``. All sources are assumed independent.
-    ``Ro`` sets finite gain in this macromodel; its equivalent ``Rleak`` is
-    not an additional physical resistor noise source. An op-amp's ``e_n`` and
+    Every external resistor contributes independent one-sided current PSD
+    ``4*k_B*T/R``. For a branch incidence vector ``b``, its two-sided nodal
+    intensity is ``2*k_B*T/R * outer(b, b)``. Interstage noise flows through
+    both terminals, producing correlations between output and summing-node
+    currents. Input current noise injects at ``s``; input voltage noise drives
+    the op-amp as an output current ``gm*e_n``. The resulting nodal intensity
+    ``S`` becomes ``Q = inv(M) @ S @ inv(M).T``, where ``M`` is the
+    capacitance matrix. This generally gives correlated state noise.
+    ``Ro`` is an active op-amp macromodel parameter, not another external
+    noisy resistor. An op-amp's ``e_n`` and
     ``i_n`` depend on its internal design and must come from characterization
     or a datasheet; ``gm``, ``Ro``, and ``Co`` cannot determine them [1]_.
 
@@ -641,34 +662,36 @@ class ActiveRC(Frontend):
         Finite positive op-amp pole capacitance in farads. Supply either
         ``Co`` or ``GBWP``, never both.
     omega_u : float or array_like, shape (N,), optional
-        Integrator reference angular frequency in rad/s. Defaults to the
-        largest absolute entry of each ideal ``[A | B]`` row over ``J, K``.
+        Reference angular frequency in rad/s for the compatibility attribute
+        ``R_int = 1/(omega_u*C_design)``. Defaults to the largest absolute
+        entry of each ideal ``[A | B]`` row over ``J, K``. Actual branch
+        resistances depend on the coefficients, not this reference value.
     v_n : float or array_like, shape (N,), optional
         One-sided state-referred noise density in V/sqrt(Hz); overrides the
         ideal frontend's state covariance when supplied. Defaults to ``None``.
         Set ``thermal_noise=False`` when using this legacy override.
     Cp : float or array_like, shape (N,), (J, N), or (J, K, N), optional
-        Actual parasitic capacitance at each integrator node, in farads;
-        defaults to zero.
+        Parasitic capacitance parallel to the feedback capacitor, in farads;
+        defaults to zero. Retains the ``Ctot = Cint + Cp`` convention.
     C_design : float or array_like, shape (N,), (J, N), or (J, K, N), optional
-        Nominal total capacitance used to size ``R_int``, in farads. Defaults
-        to ``Cint``.
+        Nominal total feedback capacitance used to size all branch resistors,
+        in farads. Defaults to ``Cint``.
     DC_gain : float or array_like, shape (N,), (J, N), or (J, K, N), optional
         Positive linear op-amp DC voltage gain in V/V, not decibels.
-        Resolves ``Ro = DC_gain/gm``; ``inf`` removes integrator leakage.
+        Resolves ``Ro = DC_gain/gm``; ``inf`` removes intrinsic output leakage.
         Component batches broadcast and cyclic phases repeat as for ``Ro``.
     GBWP : float or array_like, shape (N,), (J, N), or (J, K, N), optional
         Finite positive op-amp gain-bandwidth product in Hz, not rad/s.
         Resolves ``Co = gm/(2*pi*GBWP)``. Component batches broadcast and
         cyclic phases repeat as for ``Co``.
     thermal_noise : bool, optional
-        Add Johnson noise of the physical ``R_int`` to inherited state noise.
+        Add Johnson noise of every ``R_A`` and ``R_B`` branch to inherited noise.
         Defaults to ``True``; pass ``False`` for a noiseless circuit model.
     temperature : float, optional
         Absolute temperature in kelvin; defaults to ``300``.
     opamp_voltage_noise : float or array_like, shape (N,), (J, N), or (J, K, N), optional
-        White input-referred voltage density ``e_n`` in V/sqrt(Hz), applied
-        before the op-amp pole. Defaults to zero. Supply a measured or
+        White differential input-referred voltage density ``e_n`` in
+        V/sqrt(Hz). Defaults to zero. Supply a measured or
         datasheet value; this parameter also works without ``thermal_noise``.
     opamp_current_noise : float or array_like, shape (N,), (J, N), or (J, K, N), optional
         White current density ``i_n`` in A/sqrt(Hz), referred to the
@@ -686,6 +709,15 @@ class ActiveRC(Frontend):
     -------
     ActiveRC
         Independent ``2N``-state circuit realization.
+
+    Notes
+    -----
+    All components use differential-equivalent values. The ngspice circuit
+    implements matched halves with ``2*C``, ``R/2`` and amplifier current
+    ``gm`` times the full differential input voltage at each output. Its
+    noiseless common-mode servo does not affect differential dynamics.
+    ``G_A``, ``R_A`` have shape ``(J, K, N, N)`` and ``G_B``, ``R_B`` have
+    shape ``(J, K, N, L+M)``. ``capacitance_matrix`` is ``(J, K, 2N, 2N)``.
 
     Examples
     --------
@@ -845,18 +877,49 @@ class ActiveRC(Frontend):
         self.GBWP = gm_actual / (2 * np.pi * Co_actual)
         self.DC_gain = gm_actual * _phases(self.Ro, J, K, N)
         self.R_int = 1 / (self.omega_u * _phases(self.C_design, J, K, N))
-        omega = 1 / (self.R_int * self.Ctot)
-        omega_t = gm_actual / Co_actual
         self.thermal_noise = bool(thermal_noise)
         self.temperature = float(temperature)
-        A = np.zeros((J, K, 2 * N, 2 * N))
-        B = np.zeros((J, K, 2 * N, af.L + af.M))
-        A[..., :N, :N] = -np.eye(N) * (omega / self.DC_gain)[..., :, None]
-        A[..., :N, N:] = np.eye(N) * omega[..., :, None]
-        gain = (omega_t / self.omega_u)[..., :, None]
-        A[..., N:, :N] = gain * af.A[:, np.arange(K) % af.A.shape[1]]
-        A[..., N:, N:] = -np.eye(N) * omega_t[..., :, None]
-        B[..., N:, :] = gain * af.B[:, np.arange(K) % af.B.shape[1]]
+        # Signed conductances encode the desired *integrator* coefficient.
+        # An inverting op-amp needs the opposite source polarity at its
+        # summing node; differential pairs implement that with crossed wires.
+        design = _phases(self.C_design, J, K, N)[..., :, None]
+        self.G_A = design * af.A[:, np.arange(K) % af.A.shape[1]]
+        self.G_B = design * af.B[:, np.arange(K) % af.B.shape[1]]
+        self.R_A = np.divide(
+            1.0,
+            np.abs(self.G_A),
+            out=np.full_like(self.G_A, np.inf),
+            where=self.G_A != 0,
+        )
+        self.R_B = np.divide(
+            1.0,
+            np.abs(self.G_B),
+            out=np.full_like(self.G_B, np.inf),
+            where=self.G_B != 0,
+        )
+        incoming = np.abs(self.G_A).sum(-1) + np.abs(self.G_B).sum(-1)
+        outgoing = np.abs(self.G_A).sum(-2)
+        eye = np.eye(N)
+        # z = [output voltage x; inverting summing-node voltage s].
+        # M dz/dt = H z + U [u; v]. Feedback capacitors connect x to s;
+        # Co and Ro terminate the output, and every interstage resistor loads
+        # both its source output and destination summing node.
+        self.capacitance_matrix = np.zeros((J, K, 2 * N, 2 * N))
+        self.capacitance_matrix[..., :N, :N] = (
+            eye * (Co_actual + self.Ctot)[..., :, None]
+        )
+        self.capacitance_matrix[..., N:, N:] = eye * self.Ctot[..., :, None]
+        self.capacitance_matrix[..., :N, N:] = -eye * self.Ctot[..., :, None]
+        self.capacitance_matrix[..., N:, :N] = -eye * self.Ctot[..., :, None]
+        H = np.zeros_like(self.capacitance_matrix)
+        H[..., :N, :N] = -eye * (1 / _phases(self.Ro, J, K, N) + outgoing)[..., :, None]
+        H[..., :N, N:] = -np.swapaxes(self.G_A, -1, -2) - eye * gm_actual[..., :, None]
+        H[..., N:, :N] = -self.G_A
+        H[..., N:, N:] = -eye * incoming[..., :, None]
+        U = np.zeros((J, K, 2 * N, af.L + af.M))
+        U[..., N:, :] = -self.G_B
+        A = np.linalg.solve(self.capacitance_matrix, H)
+        B = np.linalg.solve(self.capacitance_matrix, U)
         C = np.pad(af.C, ((0, 0), (0, 0), (0, 0), (0, N)))
         C_hat = (
             None
@@ -895,6 +958,7 @@ class ActiveRC(Frontend):
             self.state_covariance = np.pad(
                 per_state_intensity(density), ((0, N), (0, N))
             )
+        self._netlist_state_covariance = deepcopy(self.state_covariance)
         if (
             thermal_noise
             or opamp_voltage_noise is not None
@@ -902,13 +966,23 @@ class ActiveRC(Frontend):
         ):
             en = _phases(self.opamp_voltage_noise, J, K, N)
             ina = _phases(self.opamp_current_noise, J, K, N)
-            intensity = np.zeros((J, K, 2 * N, 2 * N))
-            current_psd = ina**2
+            # Two-sided nodal current intensity. An interstage resistor's
+            # single noise current enters both terminals with opposite signs
+            # (or equal differential signs for a crossed connection).
+            nodal = np.zeros_like(self.capacitance_matrix)
             if thermal_noise:
-                current_psd = current_psd + 4 * k_B * temperature / self.R_int
+                nodal[..., :N, :N] = eye * outgoing[..., :, None]
+                nodal[..., N:, N:] = eye * incoming[..., :, None]
+                nodal[..., :N, N:] = np.swapaxes(self.G_A, -1, -2)
+                nodal[..., N:, :N] = self.G_A
+                nodal *= 2 * k_B * temperature
             idx = np.arange(N)
-            intensity[..., idx, idx] = current_psd / (2 * self.Ctot**2)
-            intensity[..., N + idx, N + idx] = (omega_t * en) ** 2 / 2
+            nodal[..., idx, idx] += (gm_actual * en) ** 2 / 2
+            nodal[..., N + idx, N + idx] += ina**2 / 2
+            inverse = np.linalg.solve(
+                self.capacitance_matrix, np.broadcast_to(np.eye(2 * N), nodal.shape)
+            )
+            intensity = inverse @ nodal @ np.swapaxes(inverse, -1, -2)
             _add_state_intensity(self, intensity)
 
     def __getitem__(self, j: int) -> "ActiveRC":
@@ -937,75 +1011,148 @@ class ActiveRC(Frontend):
             "GBWP",
             "DC_gain",
             "R_int",
+            "G_A",
+            "G_B",
+            "R_A",
+            "R_B",
+            "capacitance_matrix",
             "opamp_voltage_noise",
             "opamp_current_noise",
         ):
             value = getattr(new, name)
             setattr(new, name, value[[j % value.shape[0]]])
+        if new._netlist_state_covariance is not None:
+            value = new._netlist_state_covariance
+            new._netlist_state_covariance = value[[j % value.shape[0]]]
         return new
 
     def _state_netlist_lines(self, F: Optional[np.ndarray]) -> list[str]:
-        """Emit an RC/VCCS macromodel of the augmented op-amp equations.
+        """Emit differential resistor connections and finite-gain op-amps.
 
         Parameters
         ----------
         F : ndarray, shape (2N, 2N), or None
-            State-noise factor; only its integrator rows are usually nonzero.
+            Inherited state-noise factor. Circuit noise is emitted separately
+            at each physical resistor and op-amp input.
 
         Returns
         -------
         list[str]
-            Ngspice component lines for ``x`` and ``p`` state voltages.
+            Physical nodes plus unloaded differential state readouts.
         """
         lines = []
-        for n in range(self.N_ideal):
-            p = self.N_ideal + n
-            lines += [
-                f"Cx{n} x{n} 0 {float(self.Ctot[0, 0, n])!r}",
-                f"Gxp{n} 0 x{n} x{p} 0 {float(1 / self.R_int[0, 0, n])!r}",
-                f"Cop{n} x{p} 0 {float(self.Co[0, 0, n])!r}",
-                f"Rop{n} x{p} 0 {float(1 / self.gm[0, 0, n])!r}",
-            ]
-            if np.isfinite(self.Ro[0, 0, n]):
-                lines.append(
-                    f"Rleak{n} x{n} 0 {float(self.DC_gain[0, 0, n] * self.R_int[0, 0, n])!r}"
+        h = self.dt / 32
+
+        def noise(label: str, a: str, b: str, intensity: float) -> None:
+            if intensity > 0:
+                lines.extend(
+                    [
+                        f"Vn{label} n{label} 0 dc 0 trnoise({float(np.sqrt(intensity / h))!r} {h!r} 0 0)",
+                        f"Bn{label} {a} {b} I = v(n{label})",
+                    ]
                 )
-            for j, a in enumerate(self.A[0, 0, p, : self.N_ideal]):
-                g = self.Co[0, 0, n] * a
-                if g:
-                    lines.append(f"Gax{n}_{j} 0 x{p} x{j} 0 {float(g)!r}")
-            for ell, b in enumerate(self.B[0, 0, p, : self.L]):
-                g = self.Co[0, 0, n] * b
-                if g:
-                    lines.append(f"Gu{n}_{ell} 0 x{p} u{ell} 0 {float(g)!r}")
-            for m, b in enumerate(self.B[0, 0, p, self.L :]):
-                g = self.Co[0, 0, n] * b
-                if g:
-                    lines.append(f"Gd{n}_{m} 0 x{p} d{m} 0 {float(g)!r}")
+
+        # All public values are differential-equivalent components. Each
+        # matched half has 2*C, 2*g and R/2: subtracting the half-circuit KCL
+        # equations and dividing by two recovers capacitance_matrix exactly.
+        # The two independent R/2 noise currents recover PSD 4*k*T/R.
+        for prefix, count in (("u", self.L), ("d", self.M)):
+            for n in range(count):
+                for side, sign in (("p", 0.5), ("m", -0.5)):
+                    lines.append(
+                        f"B{prefix}{n}{side} {prefix}{n}{side} 0 V = {sign}*v({prefix}{n})"
+                    )
+        for n in range(self.N_ideal):
+            gm = float(self.gm[0, 0, n])
+            # Components can have singleton J/K axes; batch selection has
+            # already aligned them and netlist() requires J=K=1.
+            for side in ("p", "m"):
+                op, summing = f"o{n}{side}", f"s{n}{side}"
+                lines.extend(
+                    [
+                        f"Cint{n}{side} {op} {summing} {float(2 * self.Cint[0, 0, n])!r}",
+                        f"Cop{n}{side} {op} 0 {float(2 * self.Co[0, 0, n])!r}",
+                        # This common-mode servo has zero differential current.
+                        f"Bcm{n}{side} {op} 0 I = {gm!r}*(v(o{n}p)+v(o{n}m))",
+                    ]
+                )
+                if self.Cp[0, 0, n]:
+                    lines.append(
+                        f"Cp{n}{side} {op} {summing} {float(2 * self.Cp[0, 0, n])!r}"
+                    )
+                if np.isfinite(self.Ro[0, 0, n]):
+                    lines.append(
+                        f"Rop{n}{side} {op} 0 {float(self.Ro[0, 0, n] / 2)!r} noisy=0"
+                    )
+            lines.extend(
+                [
+                    f"Gamp{n}p o{n}p 0 s{n}p s{n}m {gm!r}",
+                    f"Gamp{n}m 0 o{n}m s{n}p s{n}m {gm!r}",
+                    f"Bx{n} x{n} 0 V = v(o{n}p,o{n}m)",
+                    f"Bx{self.N_ideal + n} x{self.N_ideal + n} 0 V = v(s{n}p,s{n}m)",
+                ]
+            )
+            noise(
+                f"iin{n}",
+                f"s{n}m",
+                f"s{n}p",
+                float(self.opamp_current_noise[0, 0, n] ** 2 / 2),
+            )
+            noise(
+                f"en{n}",
+                f"o{n}p",
+                f"o{n}m",
+                float((gm * self.opamp_voltage_noise[0, 0, n]) ** 2 / 2),
+            )
+            for prefix, conductances in (("a", self.G_A), ("b", self.G_B)):
+                for j, g in enumerate(conductances[0, 0, n]):
+                    if not g:
+                        continue
+                    source = (
+                        f"o{j}"
+                        if prefix == "a"
+                        else (f"u{j}" if j < self.L else f"d{j - self.L}")
+                    )
+                    resistance = float(1 / (2 * abs(g)))
+                    for side, other in (("p", "m"), ("m", "p")):
+                        # Negative ideal coefficient: ordinary inverting
+                        # connection. Positive: cross the differential pair.
+                        a, b = source + (side if g < 0 else other), f"s{n}{side}"
+                        label = f"{prefix}{n}_{j}{side}"
+                        lines.append(f"R{label} {a} {b} {resistance!r}")
+                        if self.thermal_noise:
+                            noise(label, a, b, 2 * k_B * self.temperature / resistance)
         if F is not None:
-            caps = np.r_[self.Ctot[0, 0], self.Co[0, 0]]
-            for n, C in enumerate(caps):
-                rhs = [f"{float(a)!r}*v(w{p})" for p, a in enumerate(F[n]) if a]
+            currents = self.capacitance_matrix[0, 0] @ F
+            for n, row in enumerate(currents):
+                rhs = [f"{float(a)!r}*v(w{p})" for p, a in enumerate(row) if a]
                 if rhs:
-                    lines.append(f"Bwn{n} 0 x{n} I = {float(C)!r}*({' + '.join(rhs)})")
+                    node = f"o{n}" if n < self.N_ideal else f"s{n - self.N_ideal}"
+                    lines.extend(
+                        [
+                            f"Bwn{n}p 0 {node}p I = {' + '.join(rhs)}",
+                            f"Bwn{n}m {node}m 0 I = {' + '.join(rhs)}",
+                        ]
+                    )
         return lines
 
     def netlist(
         self, size: int, x0: Optional[ArrayLike] = None, seed: Optional[int] = None
     ) -> str:
-        """Generate an ngspice validation macromodel with RC op-amp states.
+        """Generate a resistor-connected differential active-RC circuit.
 
         The common source, comparator and DAC rows are shared with
-        :meth:`GmC.netlist`; capacitor, resistor and VCCS rows implement this
-        class's ``2N`` state equations. This validates the macromodel, not a
-        transistor-level op-amp.
+        :meth:`GmC.netlist`. Input, DAC and interstage connections are physical
+        resistors, with individual transient Johnson-noise sources. Only the
+        op-amps use controlled current sources. This validates a single-pole
+        op-amp macromodel, not a transistor-level op-amp.
 
         Parameters
         ----------
         size : int
             Number of decisions, including the initial decision.
         x0 : array_like, shape (2N,), optional
-            Initial integrator and op-amp states; defaults to zero.
+            Initial output and summing-node voltages; defaults to zero.
         seed : int, optional
             Ngspice noise seed; defaults to ngspice's seed.
 
@@ -1014,4 +1161,21 @@ class ActiveRC(Frontend):
         str
             Complete ngspice netlist for the supported ``J = K = 1`` model.
         """
-        return GmC.netlist(self, size, x0, seed)
+        netlist = GmC.netlist(self, size, x0, seed)
+        initial = np.zeros(self.N) if x0 is None else np.asarray(x0, dtype=float)
+        values = []
+        for n, value in enumerate(initial):
+            node = f"o{n}" if n < self.N_ideal else f"s{n - self.N_ideal}"
+            values.extend(
+                (
+                    f"v({node}p)={float(value / 2)!r}",
+                    f"v({node}m)={float(-value / 2)!r}",
+                )
+            )
+        return (
+            "\n".join(
+                ".ic " + " ".join(values) if line.startswith(".ic ") else line
+                for line in netlist.splitlines()
+            )
+            + "\n"
+        )

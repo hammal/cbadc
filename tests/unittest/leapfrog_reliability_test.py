@@ -93,9 +93,11 @@ def test_high_resolution_survives_long_records_and_bounded_states(order, edge):
 @pytest.mark.parametrize("edge", (0.0, 0.125, 0.25))
 @pytest.mark.parametrize("order, target", ((7, 120), (7, 150), (12, 150)))
 def test_quiet_circuit_realizations_preserve_high_resolution(order, target, edge):
-    """Physical Gm-C and finite-bandwidth Active-RC retain the ideal result.
+    """The limit of negligible circuit error retains the ideal result.
 
     Use 262,144 samples at 150 dB to resolve sub-dB circuit differences.
+    ActiveRC needs large loaded gain as well as a fast intrinsic pole; these
+    extreme parameters test the ideal limit, not a practical op-amp design.
     """
     ideal, osr = paper_leapfrog(order, target, edge)
     circuits = (
@@ -103,9 +105,9 @@ def test_quiet_circuit_realizations_preserve_high_resolution(order, target, edge
         ActiveRC(
             ideal,
             Cint=2e-12,
-            gm=1e-3,
-            Ro=1e7,
-            Co=1e-14,
+            gm=0.1,
+            Ro=1e9,
+            Co=1e-12,
             thermal_noise=False,
         ),
     )
@@ -162,8 +164,11 @@ def test_high_order_noisy_circuits_are_stationary(order, target, realization, ed
     if realization == "gmC":
         model = GmC(ideal, Cint=2e-11, Ro=1e6, thermal_noise=True)
     else:
+        # The old 1 mS output stage lost substantial gain under the resistor
+        # loads. Keep bandwidth fixed while increasing output drive, so this
+        # fixture still tests a high-resolution noisy, stationary converter.
         model = ActiveRC(
-            ideal, Cint=2e-11, gm=1e-3, Ro=1e6, Co=1e-13, thermal_noise=True
+            ideal, Cint=2e-11, gm=0.1, Ro=1e6, Co=1e-11, thermal_noise=True
         )
 
     measured = np.array(
@@ -194,14 +199,37 @@ def test_high_order_noisy_circuits_are_stationary(order, target, realization, ed
     assert abs(late - early) < 0.1 * early
 
 
+def test_active_rc_resistor_loading_limits_resolution():
+    """A fast intrinsic pole alone cannot compensate for weak output drive."""
+    ideal, osr = paper_leapfrog(7, 120)
+    measured = []
+    # Equal intrinsic DC gain (1e8) and pole (1e11 rad/s); output drive
+    # relative to the same external resistor network is the difference.
+    for gm, ro, co in ((1e-3, 1e11, 1e-14), (0.1, 1e9, 1e-12)):
+        model = ActiveRC(ideal, Cint=2e-12, gm=gm, Ro=ro, Co=co, thermal_noise=False)
+        measured.append(
+            simulate_snr(
+                model,
+                osr,
+                amp=[0.0],
+                full_scale=1.0,
+                f=BW / 4,
+                k=14,
+                warmup=8192,
+                seed=7,
+            )["snr_u_hat"].item()
+        )
+    assert measured[1] > measured[0] + 10
+
+
 @pytest.mark.parametrize("edge", (0.0, 0.125, 0.25))
 @pytest.mark.parametrize("realization", ("gmC", "activeRC"))
 def test_noisy_circuit_resolution_matrix(realization, edge):
     """Damped circuit noise has stable SNDR and follows T and C scaling.
 
-    Gm-C keeps Ro*C fixed across capacitor values, so its deterministic
-    leakage stays fixed. Active-RC keeps its op-amp Ro fixed for the same
-    reason. The physical noise floor need not meet the ideal SNR target.
+    Scale all physical conductances and capacitances together, so loaded
+    deterministic dynamics stay fixed and thermal intensity scales as 1/C.
+    The physical noise floor need not meet the ideal SNR target.
     """
     ideal, osr = paper_leapfrog(4, 90, edge)
 
@@ -217,9 +245,9 @@ def test_noisy_circuit_resolution_matrix(realization, edge):
         return ActiveRC(
             ideal,
             Cint=C,
-            gm=1e-3,
-            Ro=1e6,
-            Co=1e-13,
+            gm=1e-3 * C / 1e-13,
+            Ro=1e6 * 1e-13 / C,
+            Co=C,
             temperature=temperature,
             thermal_noise=thermal_noise,
         )

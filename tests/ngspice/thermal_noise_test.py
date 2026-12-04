@@ -1,8 +1,9 @@
 """Validate circuit thermal noise with independent ngspice source netlists.
 
-The ordinary circuit netlist injects a factor of the total state covariance.
-Here separate ngspice sources inject the resistor, OTA and op-amp currents,
-so the physical-source comparison does not reuse that covariance factor.
+ActiveRC emits individual resistor and op-amp noise currents. The GmC helper
+replaces its aggregate covariance source with independent OTA/resistor
+currents. Neither component-source comparison reuses the total covariance
+factor. A separate hand-written ActiveRC reference checks native resistor PSDs.
 """
 
 import numpy as np
@@ -58,15 +59,18 @@ def _theory_variance(realization, source, temperature, capacitance):
         decay = (gm + 1 / ro) / capacitance
         q = 2 * k_B * temperature * (gamma * gm + 1 / ro) / capacitance**2
         return q / (2 * decay)
-    r_int, omega_t = 1 / (pole * design), 1e6
-    A = np.array([[0, 1 / (r_int * capacitance)], [-omega_t, -omega_t]])
-    resistor = (
-        2 * k_B * temperature / r_int if source in ("resistor", "combined") else 0
-    )
+    # A real feedback R between output and summing node, feedback C, and
+    # an op-amp output gm/Ro/Co. No covariance or matrices from ActiveRC.
+    g, gm, co = pole * design, 1e-4, 1e-10
+    M = np.array([[co + capacitance, -capacitance], [-capacitance, capacitance]])
+    H = np.array([[-g, g - gm], [g, -g]])
+    inverse = np.linalg.inv(M)
+    A = inverse @ H
+    resistor = 2 * k_B * temperature * g if source in ("resistor", "combined") else 0
     current = (5e-14) ** 2 / 2 if source in ("current", "combined") else 0
-    qx = (resistor + current) / capacitance**2
-    qp = (omega_t * 2e-7) ** 2 / 2 if source in ("voltage", "combined") else 0
-    return solve_continuous_lyapunov(A, -np.diag([qx, qp]))[0, 0]
+    voltage = (gm * 2e-7) ** 2 / 2 if source in ("voltage", "combined") else 0
+    S = resistor * np.array([[1.0, -1.0], [-1.0, 1.0]]) + np.diag([voltage, current])
+    return solve_continuous_lyapunov(A, -(inverse @ S @ inverse.T))[0, 0]
 
 
 def _physical_netlist(circuit, size, seed):
@@ -74,10 +78,15 @@ def _physical_netlist(circuit, size, seed):
 
     A unit-density ngspice ``trnoise`` voltage has RMS ``1/sqrt(h)`` at
     interval ``h``. Each B row converts it to a current with coefficient
-    ``sqrt(S_I/2)`` for one-sided current PSD ``S_I``. For op-amp voltage
-    noise, ``Co * omega_t * e_n/sqrt(2)`` injects into the pole capacitor.
+    ``sqrt(S_I/2)`` for one-sided current PSD ``S_I``. ActiveRC already emits
+    its physical sources and therefore needs no replacement.
     """
     netlist = circuit.netlist(size, seed=seed)
+    if isinstance(circuit, ActiveRC):
+        # ActiveRC now emits independent physical branch noise itself.
+        # A separate hand-written resistor network is tested in
+        # active_rc_resistor_test.py; this helper is needed only for GmC.
+        return netlist
     lines = [
         line
         for line in netlist.splitlines()
@@ -95,20 +104,9 @@ def _physical_netlist(circuit, size, seed):
                 )
             )
 
-    if isinstance(circuit, ActiveRC):
-        if circuit.thermal_noise:
-            add(
-                "rint",
-                0,
-                np.sqrt(2 * k_B * circuit.temperature / circuit.R_int[0, 0, 0]),
-            )
-        add("iin", 0, float(circuit.opamp_current_noise[0, 0, 0]) / np.sqrt(2))
-        en = float(circuit.opamp_voltage_noise[0, 0, 0])
-        add("en", 1, float(circuit.gm[0, 0, 0]) * en / np.sqrt(2))
-    else:
-        gm = float(abs(circuit.gm_A[0, 0, 0]).sum() + abs(circuit.gm_B[0, 0, 0]).sum())
-        add("ota", 0, np.sqrt(2 * k_B * circuit.temperature * circuit.gamma * gm))
-        add("ro", 0, np.sqrt(2 * k_B * circuit.temperature / circuit.Ro[0, 0, 0]))
+    gm = float(abs(circuit.gm_A[0, 0, 0]).sum() + abs(circuit.gm_B[0, 0, 0]).sum())
+    add("ota", 0, np.sqrt(2 * k_B * circuit.temperature * circuit.gamma * gm))
+    add("ro", 0, np.sqrt(2 * k_B * circuit.temperature / circuit.Ro[0, 0, 0]))
     index = next(i for i, line in enumerate(lines) if line.startswith(".ic "))
     lines[index:index] = physical
     return "\n".join(lines) + "\n"

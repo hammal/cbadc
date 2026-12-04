@@ -362,9 +362,11 @@ def test_simulate_snr_noisy_circuit_batch_sweep(
         circuit = ActiveRC(
             af,
             Cint=capacitance,
-            gm=1e-9,
+            # Scale all capacitances and conductances together: identical
+            # loaded dynamics, with the expected inverse-C thermal variance.
+            gm=1e7 * capacitance,
             Ro=np.inf,
-            Co=1e-16,
+            Co=capacitance,
             omega_u=1.0,
             thermal_noise=True,
         )
