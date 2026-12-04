@@ -2440,7 +2440,10 @@ class Frontend(StateSpace):
             Number of quantizer levels.
             Defaults to ``2``.
         normalize_stf : bool, optional
-            Normalize the signal transfer function at DC.
+            Normalize the magnitude of the sampled signal transfer function
+            at DC by scaling only the analog-input coupling. The sampled
+            realization includes DAC pulse memory and direct feedthrough;
+            feedback dynamics, timing, and quantizer levels are preserved.
             Defaults to ``True``.
 
         Returns
@@ -2456,18 +2459,18 @@ class Frontend(StateSpace):
         dt = 1.0 / (2.0 * float(BW) * float(OSR))
         af = Frontend.ctsdm(ABCDc, tdac2, dt=dt, levels=int(nlev))
         if normalize_stf:
-            # Use sampled maps so B_v includes the chosen DAC window, including
-            # return-to-zero or delayed pulses. Linearise the quantiser as
-            # v = C x. Then x_next = A_d x + B_u u + B_v v, so at DC
-            # (I - A_d - B_v C) x = B_u u. C[-1] reads the last comparator.
+            # Linearise v[i] = y[i] in the complete sampled recurrence:
+            # [z[i]; v[i]] = ABCD [z[i-1]; v[i-1]] + [B_u; C B_u + D_L] u.
+            # z includes pulse memory when a DAC window extends past T. The
+            # comparator rows include its augmented readout and D_v v[i-1].
+            # Solve at DC rather than assuming v = af.C x or dz.N_x = af.N.
             dz = af.discretize()
-            N = af.N
-            A_d, B_u, B_v = dz.A_d[0, 0], dz.B_u[0, 0], dz.ABCD[0, 0, :N, N:]
-            C = af.C[0, 0]
-            gain = C[-1] @ np.linalg.solve(np.eye(N) - A_d - B_v @ C, B_u)
+            step, B_u = dz.ABCD[0, 0], dz.B_u[0, 0]
+            drive = np.vstack((B_u, dz.C[0, 0] @ B_u + dz.D_L[0, 0]))
+            gain = np.linalg.solve(np.eye(step.shape[0]) - step, drive)[-1, 0]
             # Scale only the input coupling: |STF(0)| becomes one, while the
             # feedback dynamics and quantiser code levels stay as designed.
-            af.B[..., 0] /= np.abs(gain[0])
+            af.B[..., 0] /= np.abs(gain)
         return af, float(OSR)
 
     @staticmethod
@@ -2823,6 +2826,7 @@ class Discretization:
         # 4. A zero C and D comparator row means no decision at that phase.
         # Its output row must copy the previous decision instead.
         quiet = (np.abs(model.C).sum(-1) + np.abs(model.D).sum(-1) == 0.0)[..., None]
+        self._quiet = quiet[..., 0]
         self.C = np.zeros((J_m, K, M, N_x))
         self.C[..., :N_P] = np.where(quiet, 0.0, full.C[..., persistent])
         self.D_L = np.broadcast_to(
@@ -2952,6 +2956,7 @@ class Discretization:
             "B_aug_u",
             "noise_factor",
             "B_flicker",
+            "_quiet",
         ):
             value = getattr(self, name)
             if value is not None and value.shape[0] != 1:
@@ -3183,13 +3188,22 @@ class Discretization:
                 excitation[k::K, N_x:] += np.einsum(
                     "jab,ibj->iaj", C, excitation[k::K, :N_x]
                 )
-        # Comparator noise G n[i] completes e_y at every edge.
+        # Comparator noise applies only to actual decisions after initialization.
         if af.output_covariance is not None:
-            excitation[:, N_x:] += np.einsum(
+            noise = np.einsum(
                 "mk,ikj->imj",
                 positive_semidefinite(af.output_covariance),
                 rng.normal(size=(size, M, J)),
             )
+            if self._quiet.any():
+                for k in range(K):
+                    rows = slice(k or K, size, K)  # retain step-zero behavior
+                    quiet = self._quiet[:, k]
+                    if quiet.all():
+                        noise[rows] = 0
+                    elif quiet.any():
+                        noise[rows] *= (~quiet.T)[None, ...]
+            excitation[:, N_x:] += noise
 
     def __str__(self) -> str:
         """Summarize state dimensions and numerical diagnostics."""
