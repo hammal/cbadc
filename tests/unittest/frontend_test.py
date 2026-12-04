@@ -435,6 +435,49 @@ def test_zero_comparator_row_holds_per_frontend():
     assert dz.ABCD[1, 0, dz.N_x, dz.N_x] == 1.0
 
 
+@pytest.mark.parametrize("engine", ["numpy", "numba"])
+@pytest.mark.parametrize("levels", [2, 3, 4])
+def test_quiet_comparator_holds_with_noise_per_batch_and_phase(engine, levels):
+    C = np.ones((2, 2, 1, 1))
+    C[0, 1] = 0
+    C[1, 0] = 0
+    af = Frontend([[1]], [[0]], C, dt=1, discrete=True, levels=levels)
+    af.output_covariance = [[4.0]]
+    result = af.simulate(100, record=("v", "y"), seed=3, engine=engine, verbose=False)
+    v, y = result["v"][:, 0], result["y"][:, 0]
+    np.testing.assert_array_equal(v[1::2, 0], v[0::2, 0])
+    np.testing.assert_array_equal(v[2::2, 1], v[1:-1:2, 1])
+    np.testing.assert_array_equal(y[1::2, 0], v[0::2, 0])
+    np.testing.assert_array_equal(y[2::2, 1], v[1:-1:2, 1])
+
+
+def test_quiet_noise_mask_preserves_active_correlations_and_initialization():
+    C = np.array([[[[1], [0]], [[0], [1]]]])
+    af = Frontend([[1]], [[0, 0]], C, dt=1, discrete=True)
+    af.output_covariance = [[4, 1], [1, 4]]
+    dz = af.discretize()
+    excitation = np.empty((6, dz.N_x + af.M, 1))
+    dz.precompute_excitation(excitation, np.random.default_rng(7))
+    draws = np.random.default_rng(7).normal(size=(6, af.M, 1))
+    expected = np.einsum(
+        "mk,ikj->imj", fe.positive_semidefinite(af.output_covariance), draws
+    )
+    expected[1::2, 0] = 0
+    expected[2::2, 1] = 0  # keep comparator noise at initialization
+    np.testing.assert_allclose(excitation[:, dz.N_x :], expected)
+
+
+def test_repeated_sine_batch_keeps_matching_quiet_mask():
+    C = np.ones((2, 2, 1, 1))
+    C[0, 1] = 0
+    C[1, 0] = 0
+    af = Frontend([[1]], [[1, 0]], C, dt=1, discrete=True, input=Sinusoid(0.1, 0.1))
+    dz = af.discretize()
+    members = np.array([1, 0, 1])
+    repeated = dz._repeat_sine_batch(af, members, np.ones(3), 0)
+    np.testing.assert_array_equal(repeated._quiet, dz._quiet[members])
+
+
 def test_time_interleaved_hold_matches_zero_rows():
     """Generated triggers equal a hand-written cyclic C with silent rows.
 
