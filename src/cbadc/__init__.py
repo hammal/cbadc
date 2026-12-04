@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from . import circuit, estimator, fom, frontend, noise, snr
 from .__version__ import __version__
-from .circuit import ActiveRC, GmC
+from .circuit import ActiveRC, GmC, SwitchedCapacitor
 from .estimator import StateSpaceFilter, WienerFilter
 from .frontend import (
     DAC,
@@ -78,6 +78,7 @@ __all__ = [
     "Sinusoid",
     "StateSpace",
     "StateSpaceFilter",
+    "SwitchedCapacitor",
     "WienerFilter",
     "__version__",
     "cascade",

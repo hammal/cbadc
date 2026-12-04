@@ -4,6 +4,7 @@
 transconductances are sized by ``C_design``; the realized ``Cint + Cp`` and
 finite output resistance determine the actual dynamics.
 ``ActiveRC`` adds one finite-bandwidth op-amp state per integrator.
+``SwitchedCapacitor`` realizes a discrete-time charge-transfer integrator.
 """
 
 from __future__ import annotations
@@ -87,6 +88,459 @@ def _add_comparator_noise(af: Frontend, rms: Optional[ArrayLike]) -> None:
     if af.output_covariance is not None:
         covariance += af.output_covariance
     af.output_covariance = covariance
+
+
+def _sc_phase_dynamics(Cint, Cs, gm, Ro, Co, R_on):
+    """Form the two linear phase models for one SC integrator.
+
+    The state is ``[sampling capacitor voltages, op-amp input, output]``.
+    Each sampling capacitor has two switches of resistance ``R_on``. In
+    phase 1 its terminals connect to its input and ground; in phase 2 they
+    connect to its input and the op-amp's inverting node. Inputs are ideal
+    voltage sources. ``Cint`` connects the op-amp input to its output and
+    ``Co`` loads the output. The op-amp output current is ``-gm*v_in`` and
+    its output conductance is ``1/Ro``.
+
+    Parameters
+    ----------
+    Cint : float
+        Feedback capacitance in farads.
+    Cs : array_like, shape (branches,)
+        Sampling capacitances in farads.
+    gm : float
+        Amplifier transconductance in siemens.
+    Ro : float
+        Amplifier output resistance in ohms; ``inf`` removes its conductance.
+    Co : float
+        Amplifier output capacitance in farads.
+    R_on : float
+        Resistance of each closed switch in ohms.
+
+    Returns
+    -------
+    phase1, phase2 : tuple of ndarray
+        Each pair ``(A, B)`` contains continuous-time state and input matrices.
+        Each phase's input vector gives the branch voltages for that phase;
+        the caller supplies the switching and polarity.
+    """
+    Cs = np.asarray(Cs, dtype=float)
+    if Cs.ndim != 1 or not Cs.size or not np.all(np.isfinite(Cs)) or np.any(Cs <= 0):
+        raise ValueError("Cs must be a nonempty array of positive finite capacitances")
+    if not all(np.isfinite(v) and v > 0 for v in (Cint, gm, Co, R_on)):
+        raise ValueError("Cint, gm, Co, and R_on must be positive and finite")
+    if np.isnan(Ro) or Ro <= 0:
+        raise ValueError("Ro must be positive or infinite")
+    n = Cs.size
+    A1, A2 = np.zeros((n + 2, n + 2)), np.zeros((n + 2, n + 2))
+    B1, B2 = np.zeros((n + 2, n)), np.zeros((n + 2, n))
+    conductance = 1 / (2 * R_on)
+    rate = conductance / Cs
+    A1[:n, :n] = A2[:n, :n] = -np.diag(rate)
+    B1[:n], B2[:n] = np.diag(rate), np.diag(rate)
+    A1[n:, n] = -gm / Co
+    A1[n:, n + 1] = -1 / (Ro * Co)
+    A2[:n, n] = -rate
+    A2[n + 1, :n] = -conductance / Co
+    A2[n + 1, n] = -(gm + n * conductance) / Co
+    A2[n + 1, n + 1] = -1 / (Ro * Co)
+    B2[n + 1] = conductance / Co
+    A2[n] = A2[n + 1]
+    A2[n, :n] -= conductance / Cint
+    A2[n, n] -= n * conductance / Cint
+    B2[n] = B2[n + 1] + conductance / Cint
+    return (A1, B1), (A2, B2)
+
+
+def _sc_network(
+    Cs_A,
+    Cs_B,
+    polarity_A,
+    polarity_B,
+    Ctot,
+    gm,
+    Ro,
+    Co,
+    R_on,
+    branches=None,
+    timing="delaying",
+    temperature=300.0,
+):
+    """Build two-phase SC stages with buffered source connections.
+
+    The state order is output voltages, amplifier input voltages, and one
+    stored voltage for each nonzero sampling branch. Interstage sources are
+    ideal buffered copies of the output voltages.
+    """
+    N = Ctot.size
+    inputs = Cs_B.shape[-1]
+    if branches is None:
+        branches = [
+            (i, j, False) for i in range(N) for j in range(N) if Cs_A[i, j] > 0
+        ] + [(i, j, True) for i in range(N) for j in range(inputs) if Cs_B[i, j] > 0]
+    size = 2 * N + len(branches)
+    A1, A2 = np.zeros((size, size)), np.zeros((size, size))
+    B1, B2 = np.zeros((size, inputs)), np.zeros((size, inputs))
+    Q1, Q2 = np.zeros((size, size)), np.zeros((size, size))
+    for i in range(N):
+        rows = [
+            k
+            for k, (row, column, external) in enumerate(branches)
+            if row == i and (Cs_B[i, column] if external else Cs_A[i, column]) > 0
+        ]
+        if not rows:
+            A1[N + i, N + i] = A2[N + i, N + i] = -gm[i] / Co[i]
+            A1[i, N + i] = A2[i, N + i] = -gm[i] / Co[i]
+            A1[N + i, i] = A2[N + i, i] = -1 / (Ro[i] * Co[i])
+            A1[i, i] = A2[i, i] = -1 / (Ro[i] * Co[i])
+            continue
+        caps = np.array(
+            [
+                Cs_B[i, j] if external else Cs_A[i, j]
+                for _, j, external in (branches[k] for k in rows)
+            ]
+        )
+        (local_A1, local_B1), (local_A2, local_B2) = _sc_phase_dynamics(
+            Ctot[i], caps, gm[i], Ro[i], Co[i], R_on[i]
+        )
+        indices = [2 * N + k for k in rows] + [N + i, i]
+        A1[np.ix_(indices, indices)] = local_A1
+        A2[np.ix_(indices, indices)] = local_A2
+        # Two series switches per branch: two-sided voltage PSD is 2 kT (2 R_on).
+        factor = 4 * k_B * temperature * R_on[i]
+        Q1[np.ix_(indices, indices)] = factor * (local_B1 @ local_B1.T)
+        Q2[np.ix_(indices, indices)] = factor * (local_B2 @ local_B2.T)
+        for column, k in enumerate(rows):
+            _, j, external = branches[k]
+            if timing == "delaying":
+                matrix, drive, sign, local_B = A1, B1, 1, local_B1
+            else:
+                matrix, drive, sign, local_B = A2, B2, -1, local_B2
+            if external:
+                drive[indices, j] += sign * local_B[:, column] * polarity_B[i, j]
+            else:
+                matrix[indices, j] += sign * local_B[:, column] * polarity_A[i, j]
+    return (A1, B1, Q1), (A2, B2, Q2)
+
+
+class SwitchedCapacitor(Frontend):
+    """Realize a discrete-time frontend using switched capacitors.
+
+    Each state has an integration capacitor ``Cint`` and a sampling
+    capacitor for each nonzero state, input, or feedback contribution. At
+    each clock edge the sampled charge is transferred to the integrator.
+    For the ideal discrete matrices, the signed capacitor ratios are
+    ``A - I`` and ``B``.
+    The sampling capacitances are ``Cs_A[i, j] = C_design[i] * abs(A[i, j]
+    - I[i, j])`` and ``Cs_B[i, j] = C_design[i] * abs(B[i, j])``. The
+    realized ratios use ``Cint``. Negative coefficients use reversed
+    differential polarity.
+
+    The two-phase continuous-time circuit model uses ``gm``, ``Ro``, ``Co``
+    and ``R_on``. It retains amplifier-input and sampling
+    capacitor voltages as states and uses ideal buffered interstage sources.
+    Sampled inputs are held over both phases; continuous inputs evolve normally.
+    Each sampling branch has two switches of resistance ``R_on``. The
+    continuous-time matrices include finite gain and settling. The first
+    ``N_ideal`` states are integrator outputs, followed by amplifier-input
+    and sampling-capacitor voltages. The comparator updates after transfer
+    and holds its decision during sampling. Each simulation step is half a
+    clock period; full-clock results appear at indices 0, 2, 4, and so on.
+    Delaying branches sample their source in the sampling phase; non-delaying
+    branches connect their source in the transfer phase.
+    Switch thermal noise includes finite settling. Optional input-referred
+    amplifier voltage and current noise are independent white sources.
+    ``Ro`` is an effective output resistance, not a physical resistor noise
+    source. Capacitances are single-ended values.
+
+    >>> ideal = Frontend([[1]], [[0.25, 0]], [[1]], dt=1e-6,
+    ...                  discrete=True, input=Samples([2, -1, 0]))
+    >>> sc = SwitchedCapacitor(ideal, Cint=4e-12, gm=1e-3,
+    ...                        Ro=1e9, Co=1e-12, R_on=100, thermal_noise=False)
+    >>> float(sc.Cs_B[0, 0, 0, 0])  # 0.25 * 4 pF
+    1e-12
+    >>> float(sc.Cs_B[0, 0, 0, 0] / sc.Cint[0, 0, 0])
+    0.25
+    >>> result = sc.simulate(7, record="x", engine="numpy", verbose=False)
+    >>> np.round(result["x"][::2, 0, 0], 4).tolist()
+    [0.0, 0.5, 0.25, 0.25]
+    >>> sc.N > ideal.N  # amplifier and sampling-capacitor states
+    True
+    >>> nd = SwitchedCapacitor(ideal, Cint=4e-12, gm=1e-3, Ro=1e9,
+    ...                        Co=1e-12, R_on=100, timing="non_delaying", thermal_noise=False)
+    >>> float(round(nd.simulate(3, record="x", engine="numpy", verbose=False)["x"][2, 0, 0], 4))
+    0.5
+
+    Parameters
+    ----------
+    af : Frontend
+        Ideal discrete-time frontend with K=1 and one update per clock.
+    Cint : float or array_like, shape (N,), (J, N), or (J, 1, N)
+        Actual integration capacitance in farads; defaults to 1 pF.
+    C_design : float or array_like, shape (N,), (J, N), or (J, 1, N), optional
+        Nominal integration capacitance used to size sampling capacitors.
+        Defaults to ``Cint``; set it separately to study capacitance mismatch.
+        Set it to nominal ``Cint + Cp`` to compensate a known parasitic.
+    gm, Ro, Co, R_on : float or array_like, shape (N,), (J, N), or (J, 1, N)
+        Amplifier transconductance (S), output resistance (ohms), output
+        capacitance (F), and resistance of each closed switch (ohms).
+        ``Ro`` may be infinite.
+        Scalars and per-state or batch component arrays are accepted.
+    Cp : float or array_like, shape (N,), (J, N), or (J, 1, N), optional
+        Parasitic capacitance parallel to ``Cint``. Defaults to zero.
+    timing : {"delaying", "non_delaying"}, optional
+        Switch timing; defaults to ``"delaying"``.
+    thermal_noise : bool, optional
+        Include thermal noise from both closed switches per sampling branch
+        in each phase. Defaults to ``True``.
+    temperature : float, optional
+        Absolute temperature in kelvin; defaults to 300.
+    opamp_voltage_noise : float or array_like, shape (N,), (J, N), or (J, 1, N), optional
+        One-sided input-referred white voltage density in V/sqrt(Hz).
+        Defaults to zero; applied independently of ``thermal_noise``.
+    opamp_current_noise : float or array_like, shape (N,), (J, N), or (J, 1, N), optional
+        One-sided white current density into each amplifier's inverting node,
+        in A/sqrt(Hz). Defaults to zero.
+    comparator_input_noise_rms : float or array_like, shape (M,), optional
+        Independent comparator input noise in RMS volts per decision; defaults
+        to no additional noise.
+
+    Returns
+    -------
+    SwitchedCapacitor
+        Independent realization with inherited inputs and comparator settings.
+    """
+
+    def __init__(
+        self,
+        af: Frontend,
+        Cint: ArrayLike = 1e-12,
+        *,
+        gm: ArrayLike,
+        Ro: ArrayLike,
+        Co: ArrayLike,
+        R_on: ArrayLike,
+        C_design: Optional[ArrayLike] = None,
+        Cp: Optional[ArrayLike] = None,
+        timing: str = "delaying",
+        thermal_noise: bool = True,
+        temperature: float = 300.0,
+        opamp_voltage_noise: Optional[ArrayLike] = None,
+        opamp_current_noise: Optional[ArrayLike] = None,
+        comparator_input_noise_rms: Optional[ArrayLike] = None,
+    ) -> None:
+        if not isinstance(af, Frontend) or not af.discrete:
+            raise ValueError("SwitchedCapacitor needs a discrete-time Frontend")
+        if getattr(af, "_realization", None) is not None:
+            raise ValueError(
+                "realize an ideal Frontend, not another circuit realization"
+            )
+        if af.K != 1:
+            raise ValueError("the ideal frontend must have K=1")
+        if af.state_covariance is not None:
+            raise ValueError(
+                "discrete state covariance cannot be converted to continuous-time noise intensity"
+            )
+        if not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError("temperature must be finite and positive")
+        sources = deepcopy(af.input)
+        for source in [*(s for s in sources if isinstance(s, Samples)), *af.dac]:
+            if (
+                source.window is not None
+                or source.filter is not None
+                or source.shape.N != 1
+                or np.any(source.shape.A)
+            ):
+                raise ValueError(
+                    "sampled inputs and DACs must have a constant, unfiltered pulse"
+                )
+        for source in sources:
+            if isinstance(source, Samples):
+                source.values = np.repeat(source.values, 2, axis=0)
+        self.Cint = _component(Cint, "Cint", af.N)
+        self.C_design = (
+            self.Cint.copy()
+            if C_design is None
+            else _component(C_design, "C_design", af.N)
+        )
+        for name in ("Cint", "C_design"):
+            value = getattr(self, name)
+            if not np.all(np.isfinite(value)) or np.any(value <= 0):
+                raise ValueError(f"{name} must be finite and positive")
+        if timing not in ("delaying", "non_delaying"):
+            raise ValueError("timing must be 'delaying' or 'non_delaying'")
+        self.gm, self.Ro, self.Co, self.R_on = (
+            _component(value, name, af.N)
+            for value, name in ((gm, "gm"), (Ro, "Ro"), (Co, "Co"), (R_on, "R_on"))
+        )
+        self.Cp = _component(0.0 if Cp is None else Cp, "Cp", af.N)
+        self.opamp_voltage_noise = _component(
+            0.0 if opamp_voltage_noise is None else opamp_voltage_noise,
+            "opamp_voltage_noise",
+            af.N,
+        )
+        self.opamp_current_noise = _component(
+            0.0 if opamp_current_noise is None else opamp_current_noise,
+            "opamp_current_noise",
+            af.N,
+        )
+        for name in ("opamp_voltage_noise", "opamp_current_noise"):
+            value = getattr(self, name)
+            if not np.isfinite(value).all() or np.any(value < 0):
+                raise ValueError(f"{name} must be finite and nonnegative")
+        for name in ("gm", "Co", "R_on"):
+            value = getattr(self, name)
+            if not np.isfinite(value).all() or np.any(value <= 0):
+                raise ValueError(f"{name} must be finite and positive")
+        if np.isnan(self.Ro).any() or np.any(self.Ro <= 0):
+            raise ValueError("Ro must be positive or infinite")
+        if not np.isfinite(self.Cp).all() or np.any(self.Cp < 0):
+            raise ValueError("Cp must be finite and nonnegative")
+        components = (
+            self.Cint,
+            self.C_design,
+            self.gm,
+            self.Ro,
+            self.Co,
+            self.R_on,
+            self.Cp,
+            self.opamp_voltage_noise,
+            self.opamp_current_noise,
+        )
+        if any(value.shape[1] != 1 for value in components):
+            raise ValueError("components must have K=1")
+        J, K = _component_axes(af, *components)
+        design = _phases(self.C_design, J, K, af.N)[..., :, None]
+        A = np.broadcast_to(af.A[:, np.arange(K) % af.A.shape[1]], (J, K, af.N, af.N))
+        B = np.broadcast_to(
+            af.B[:, np.arange(K) % af.B.shape[1]], (J, K, af.N, af.L + af.M)
+        )
+        signed_A = design * (A - np.eye(af.N))
+        signed_B = design * B
+        self.Cs_A, self.Cs_B = np.abs(signed_A), np.abs(signed_B)
+        self.polarity_A, self.polarity_B = np.sign(signed_A), np.sign(signed_B)
+        branches = [
+            (i, j, False)
+            for i in range(af.N)
+            for j in range(af.N)
+            if np.any(self.Cs_A[..., i, j] > 0)
+        ] + [
+            (i, j, True)
+            for i in range(af.N)
+            for j in range(af.L + af.M)
+            if np.any(self.Cs_B[..., i, j] > 0)
+        ]
+        size = 2 * af.N + len(branches)
+        physical_A = np.zeros((J, 2, size, size))
+        physical_B = np.zeros((J, 2, size, af.L + af.M))
+        noise = (
+            np.zeros((J, 2, size, size))
+            if thermal_noise
+            or opamp_voltage_noise is not None
+            or opamp_current_noise is not None
+            else None
+        )
+        values = [
+            _phases(getattr(self, name), J, K, af.N)
+            for name in (
+                "Cint",
+                "Cp",
+                "gm",
+                "Ro",
+                "Co",
+                "R_on",
+                "opamp_voltage_noise",
+                "opamp_current_noise",
+            )
+        ]
+        for j in range(J):
+            ci, cp, g, ro, co, ron, en, ina = (value[j, 0] for value in values)
+            sampling, transfer = _sc_network(
+                self.Cs_A[j, 0],
+                self.Cs_B[j, 0],
+                self.polarity_A[j, 0],
+                self.polarity_B[j, 0],
+                ci + cp,
+                g,
+                ro,
+                co,
+                ron,
+                branches,
+                timing,
+                temperature,
+            )
+            physical_A[j, 1], physical_B[j, 1] = sampling[:2]
+            physical_A[j, 0], physical_B[j, 0] = transfer[:2]
+            if noise is not None:
+                if thermal_noise:
+                    noise[j, 1], noise[j, 0] = sampling[2], transfer[2]
+                for i in range(af.N):
+                    # The output current changes both output and op-amp input voltages.
+                    voltage = (g[i] * en[i] / co[i]) ** 2 / 2
+                    noise[j, :, i, i] += voltage
+                    noise[j, :, i, af.N + i] += voltage
+                    noise[j, :, af.N + i, i] += voltage
+                    noise[j, :, af.N + i, af.N + i] += voltage
+                    noise[j, :, af.N + i, af.N + i] += (
+                        ina[i] / (ci[i] + cp[i])
+                    ) ** 2 / 2
+        readout = np.pad(af.C, ((0, 0), (0, 0), (0, 0), (0, size - af.N)))
+        readout = np.concatenate((readout, np.zeros_like(readout)), axis=1)
+        D = np.concatenate((af.D, np.zeros_like(af.D)), axis=1)
+        twin = af.C_hat if af.C_hat is not None else -np.eye(af.N)[None, None, -1:]
+        twin = np.pad(twin, ((0, 0), (0, 0), (0, 0), (0, size - af.N)))
+        super().__init__(
+            physical_A,
+            physical_B,
+            readout,
+            D,
+            dt=af.dt / 2,
+            levels=af.levels,
+            input=sources,
+            dac=deepcopy(af.dac),
+            discrete=False,
+            C_hat=twin,
+            D_hat=None if af.D_hat is None else af.D_hat.copy(),
+        )
+        self._realization = "SwitchedCapacitor"
+        self.N_ideal = af.N
+        self.x0 = np.pad(af.x0, ((0, 0), (0, size - af.N)))
+        self.output_covariance = deepcopy(af.output_covariance)
+        _add_comparator_noise(self, comparator_input_noise_rms)
+        self.state_covariance = noise
+        self.comparator_input_offset = af.comparator_input_offset.copy()
+        for name in self._per_state:
+            fill = self._per_state[name]
+            setattr(
+                self,
+                name,
+                np.pad(getattr(af, name), (0, size - af.N), constant_values=fill),
+            )
+        self.timing = timing
+        self.thermal_noise, self.temperature = bool(thermal_noise), float(temperature)
+        self.clock_period = af.dt
+
+    def __getitem__(self, j: int) -> "SwitchedCapacitor":
+        """Select a batch member together with its capacitor values."""
+        j = range(self.J)[operator.index(j)]
+        new = super().__getitem__(j)
+        for name in (
+            "Cint",
+            "C_design",
+            "Cs_A",
+            "Cs_B",
+            "polarity_A",
+            "polarity_B",
+            "gm",
+            "Ro",
+            "Co",
+            "R_on",
+            "Cp",
+            "opamp_voltage_noise",
+            "opamp_current_noise",
+        ):
+            value = getattr(new, name)
+            setattr(new, name, value[[j % value.shape[0]]])
+        return new
 
 
 class GmC(Frontend):
