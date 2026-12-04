@@ -22,9 +22,9 @@
 \begin{abstract}
 This document specifies the mathematical models implemented by the \texttt{cbadc}
 frontend simulator.  It describes the ideal clocked state-space frontend, its
-digital twin, and two physical realizations: a transconductor--capacitor
-(Gm-C) realization and an active-RC realization with finite-bandwidth
-operational amplifiers.  Particular attention is given to parameter mapping,
+digital twin, and three physical realizations: transconductor--capacitor
+(Gm-C), active-RC, and switched-capacitor integrators.  Particular attention
+is given to parameter mapping,
 one-sided noise-density conventions, correlated state-noise computation, and
 the conversion from continuous-time noise intensity to a discrete-time
 simulation covariance.  The document is a model specification rather than a
@@ -77,7 +77,7 @@ or an \(M\)-element vector; the default is zero.  For example,
 sets three constant offsets in the same units as the comparator input.  A
 positive offset is added to the input, so a binary comparator's effective
 threshold for the noise-free signal is \(-o_y\).  This offset is shared across
-batch members and phases, is copied into both circuit realizations, and does
+batch members and phases, is copied into the circuit realizations, and does
 not alter the frontend's \(\mat{A},\mat{B},\mat{C},\mat{D}\) matrices.
 During discretization it is represented by a constant auxiliary state feeding
 the comparator readout.  The recorded comparator input includes this offset.
@@ -140,22 +140,22 @@ it is not added as an independent voltage directly to each recorded state.
   \ctikzset{bipoles/length=0.85cm}
   \draw (0,2) to[cisourceAM] (0,0) node[ground]{}
     node[below=7pt] {$-G_{A,nj}x_j$};
-  \draw (2.4,2) to[cisourceAM] (2.4,0) node[ground]{}
-    node[below=7pt] {$-G_{A,nk}x_k$};
-  \draw (4.8,2) to[cisourceAM] (4.8,0) node[ground]{}
-    node[below=7pt] {$-G_{B,nq}w_q$};
-  \node at (1.2,1.0) {$\cdots$};
-  \node at (3.6,1.0) {$\cdots$};
-  \draw (0,2) -- (2.4,2) node[circ]{} -- (4.8,2) node[circ]{}
-    -- (7,2) node[circ]{} -- (9.2,2);
-  \draw (7,2) to[R, l_=$R_{o,n}$] (7,0) node[ground]{};
-  \draw (9.2,2) to[C, l_=$C_{\mathrm{tot},n}$, v^=$x_n$]
-    (9.2,0) node[ground]{};
+  \draw (3.0,2) to[cisourceAM] (3.0,0) node[ground]{}
+    node[below=7pt] {$-G_{B,nk}u_k$};
+  \draw (6.0,2) to[cisourceAM] (6.0,0) node[ground]{}
+    node[below=7pt] {$-G_{B,n(L+\ell)}v_\ell$};
+  \node at (1.5,1.0) {$\cdots$};
+  \node at (4.5,1.0) {$\cdots$};
+  \draw (0,2) -- (3.0,2) node[circ]{} -- (6.0,2) node[circ]{}
+    -- (8.5,2) node[circ]{} -- (10.8,2);
+  \draw (8.5,2) to[R, l_=$R_{o,n}$] (8.5,0) node[ground]{};
+  \draw (10.8,2) to[C, l_=$C_{\mathrm{tot},n}$, v^=$x_n$]
+    (10.8,0) node[ground]{};
  \end{tikzpicture}
  \caption{Differential-equivalent Gm-C state node. Each dependent source
  represents a modeled transconductor; ellipses indicate additional sources.
  The signed downward currents are the negatives of their injected currents.
- Here \(w_q\) is an input or a DAC waveform.
+ The input \(u_k\) and DAC feedback \(v_\ell\) have separate branches.
  The voltage arrow references \(x_n\) to ground. \(C_{\rm tot}=C_{\rm int}+C_p\);
  \(R_o\) may be infinite.}
  \label{fig:gmc}
@@ -184,9 +184,9 @@ where multiplication by capacitance is row-wise.  The realized matrices are
 All divisions in Eq.~\eqref{eq:gmc-realization} are row-wise.  Consequently,
 varying the actual capacitance while keeping \(C_{\rm design}\) fixed models
 capacitor mismatch without silently resizing the transconductors.
-In Fig.~\ref{fig:gmc}, \(\vect{w}=[\vect{u};\vect{v}]\), where the decision
-entries denote the actual DAC waveforms. The total injected current is
-\(i_{\mathrm{gm},n}=(\mat{G}_A\vect{x}+\mat{G}_B\vect{w})_n\). Each nonzero
+In Fig.~\ref{fig:gmc}, \(\vect{v}\) denotes the actual DAC waveforms.
+The total injected current is
+\(i_{\mathrm{gm},n}=(\mat{G}_A\vect{x}+\mat{G}_B[\vect{u};\vect{v}])_n\). Each nonzero
 matrix entry represents an independent modeled transconductor, including for
 the purpose of thermal-noise calculation.
 
@@ -201,13 +201,14 @@ the purpose of thermal-noise calculation.
   \draw (-3.6,3.1) node[ocirc]{} to[R, l=$R_{A,nj}$] (0,3.1)
     -- (0,1.8);
   \draw (-3.6,3.1) to[open, v_=$x_j$] (-3.6,0) node[ground]{};
-  \draw (-4.6,4.2) node[ocirc]{} to[R, l=$R_{A,nk}$] (0,4.2)
+  \draw (-6.0,5.3) node[ocirc]{} to[R, l=$R_{B,n(L+\ell)}$] (0,5.3)
     -- (0,3.1);
-  \node at (-1.0,3.65) {$\vdots$};
-  \draw (-4.6,4.2) to[open, v_=$x_k$] (-4.6,0) node[ground]{};
+  \node at (-1.0,2.4) {$\vdots$};
+  \node at (-1.0,4.2) {$\vdots$};
+  \draw (-6.0,5.3) to[open, v_=$v_\ell$] (-6.0,0) node[ground]{};
   \draw (0,1.8) to[open, v^=$s_n$] (0,0) node[ground]{};
   \draw (0,3.1) node[circ]{};
-  \draw (0,4.2) node[circ]{} -- (0,5.3) to[C, l=$C_{\mathrm{tot},n}$] (3.6,5.3)
+  \draw (0,5.3) node[circ]{} -- (0,6.4) to[C, l=$C_{\mathrm{tot},n}$] (3.6,6.4)
     -- (3.6,1.8) node[circ]{};
   \draw (2,1.8) to[cisourceAM] (2,0) node[ground]{}
     node[below=7pt] {$g_{m,n}s_n$};
@@ -216,10 +217,11 @@ the purpose of thermal-noise calculation.
   \draw (5.2,1.8) to[C, l_=$C_{o,n}$, v^=$x_n$] (5.2,0) node[ground]{};
  \end{tikzpicture}
  \caption{Differential-equivalent Active-RC integrator and op-amp macromodel.
- The voltage arrows define \(s_n\), \(x_n\), \(x_j\), and \(x_k\) relative to
+ The voltage arrows define \(s_n\), \(x_n\), \(x_j\), and \(v_\ell\) relative to
  the grounded differential reference. The source
  represents one externally driven input; the open terminals connect to
- other stage outputs, with arbitrary indices \(j\) and \(k\); the ellipsis
+ another stage output \(x_j\) and the DAC
+ feedback voltage \(v_\ell\); the ellipsis
  indicates possible additional branches. The dependent
  current is controlled by \(s_n\).}
  \label{fig:active-rc}
@@ -239,8 +241,8 @@ conductances and differential-equivalent resistors are
  \label{eq:arc-components}
 \end{align}
 Zero conductance entries correspond to infinite resistance.
-Figure~\ref{fig:active-rc} shows one input and two interstage branches; DAC
-and other branches are analogous.  For each branch, the differential wire
+Figure~\ref{fig:active-rc} shows input, DAC feedback, and interstage branches.
+For each branch, the differential wire
 polarity is selected to implement the desired coefficient sign, and is not
 depicted explicitly in this equivalent circuit. Interstage resistors also
 load their driving outputs, an effect included in the node equations.
@@ -270,6 +272,117 @@ matrices, the physical node equations are
 \end{align}
 The additional states are retained in the simulator, while comparator and twin
 readouts select the first \(N\) output states.
+
+\section{Switched-capacitor realization}
+
+\begin{figure*}[t]
+ \centering
+ \begin{tikzpicture}[circuitikz, scale=0.70, transform shape, font=\footnotesize]
+  \ctikzset{bipoles/length=0.75cm}
+  \draw (-9,8.6) node[ocirc]{} to[spst, l=$\phi_1$] (-5.8,8.6) node[circ]{};
+  \draw (-9,8.6) to[open, v^=$x_j$] (-9,-1.5) node[ground]{};
+  \draw (-5.8,8.6) to[spst, l_=$\phi_2$] (-5.8,7.4) node[ground]{};
+  \draw (-5.8,8.6) to[R, l=$R_{\rm on}$] (-4.5,8.6)
+    to[C, l=$C_{s,A,ij}$, v_=$p_{A,ij}$] (-3.0,8.6)
+    to[R, l=$R_{\rm on}$] (-1.6,8.6) node[circ]{}
+    to[spst, l=$\phi_2$] (0.2,8.6) -- (1.0,8.6) node[circ]{};
+  \draw (-1.6,8.6) to[spst, l_=$\phi_1$] (-1.6,7.4) node[ground]{};
+
+  \draw (-7.9,5.2) node[ocirc]{} to[spst, l=$\phi_1$] (-5.8,5.2) node[circ]{};
+  \draw (-7.9,5.2) to[open, v^=$u_k$] (-7.9,-1.5) node[ground]{};
+  \draw (-5.8,5.2) to[spst, l_=$\phi_2$] (-5.8,4.0) node[ground]{};
+  \draw (-5.8,5.2) to[R, l=$R_{\rm on}$] (-4.5,5.2)
+    to[C, l=$C_{s,B,ik}$, v_=$p_{B,ik}$] (-3.0,5.2)
+    to[R, l=$R_{\rm on}$] (-1.6,5.2) node[circ]{}
+    to[spst, l=$\phi_2$] (0.2,5.2) -- (1.0,5.2) node[circ]{};
+  \draw (-1.6,5.2) to[spst, l_=$\phi_1$] (-1.6,4.0) node[ground]{};
+  \node at (-3.7,6.9) {$\vdots$};
+  \node at (-3.7,3.5) {$\vdots$};
+
+  \draw (-6.8,1.8) node[ocirc]{} to[spst, l=$\phi_1$] (-5.8,1.8) node[circ]{};
+  \draw (-6.8,1.8) to[open, v^=$v_{\ell}$] (-6.8,-1.5) node[ground]{};
+  \draw (-5.8,1.8) to[spst, l_=$\phi_2$] (-5.8,0.3) node[ground]{};
+  \draw (-5.8,1.8) to[R, l=$R_{\rm on}$] (-4.5,1.8)
+    to[C, l=$C_{s,B,i(L+\ell)}$, v_=$p_{B,i(L+\ell)}$] (-3.0,1.8)
+    to[R, l=$R_{\rm on}$] (-1.6,1.8) node[circ]{}
+    to[spst, l=$\phi_2$] (0.2,1.8) -- (1.0,1.8) node[circ]{};
+  \draw (-1.6,1.8) to[spst, l_=$\phi_1$] (-1.6,0.3) node[ground]{};
+  \draw (1.0,1.8) -- (1.0,5.2) -- (1.0,8.6) -- (1.0,10.0)
+    to[C, l=$C_{{\rm tot},i}$] (2.6,10.0) -- (2.6,1.8) node[circ]{}
+    -- (4.0,1.8) node[circ]{} -- (7.2,1.8) node[ocirc]{};
+  \draw (1.0,1.8) to[open, v^=$s_i$] (1.0,-1.5) node[ground]{};
+  \draw (7.2,1.8) to[open, v^=$x_i$] (7.2,-1.5) node[ground]{};
+  \draw (2.6,1.8) to[cisourceAM, l_=$g_{m,i}s_i$] (2.6,0) node[ground]{};
+  \draw (4.0,1.8) to[R, l_=$R_{o,i}$] (4.0,0) node[ground]{};
+  \draw (5.5,1.8) to[C, l_=$C_{o,i}$] (5.5,0) node[ground]{};
+ \end{tikzpicture}
+ \caption{Single-ended equivalent of stage \(i\), showing branches driven by
+ state \(x_j\), input \(u_k\), and DAC feedback \(v_{\ell}\). Voltage arrows
+ reference these signals, the summing-node voltage \(s_i\), and the output
+ \(x_i\) to ground; \(p\) denotes each sampling-capacitor voltage.
+ Additional state, input, and DAC feedback branches connect in the
+ same way. The switches shown implement delaying timing; differential polarity
+ selects each coefficient's sign. Each closed switch contributes \(R_{\rm on}\),
+ and interstage sources are ideal buffers.}
+ \label{fig:sc}
+\end{figure*}
+
+\texttt{SwitchedCapacitor} starts from a discrete-time ideal frontend with
+\(K=1\), period \(T_s\), and matrices \(\mat{A}_d,\mat{B}_d\). For stage
+\(i\), the sampling capacitances and their signed connections are
+\begin{align}
+ C_{s,A,ij} &= C_{{\rm design},i}|(\mat{A}_d-\mat I)_{ij}|,\\
+ C_{s,B,ij} &= C_{{\rm design},i}|(\mat{B}_d)_{ij}|.
+ \label{eq:sc-sizing}
+\end{align}
+The sign selects the differential polarity; zero coefficients require no
+branch. State branches implement \((\mat A_d-\mat I)\vect x\), while input
+and feedback branches implement \(\mat B_{d,u}\vect u\) and
+\(\mat B_{d,v}\vect v\), respectively. Figure~\ref{fig:sc} shows one of
+each branch; the DAC branch is driven by the held decision voltage. The feedback capacitance is
+\(C_{\rm tot}=C_{\rm int}+C_p\).
+Unlike \(C_{\rm design}\), it determines the actual charge transfer. Each
+branch has two closed switches of resistance \(R_{\rm on}\), modeled as a
+series resistance \(2R_{\rm on}\), as shown in Fig.~\ref{fig:sc}. The
+switch connections match the \href{https://www.mathworks.com/help/msblks/ref/dtintegrator.html}{MathWorks DT Integrator circuit}; this is a linear
+continuous-time approximation, not an identical behavioral model.
+
+For one stage, write \(x\) for the output voltage, \(s\) for the amplifier's
+inverting-input voltage, and \(p_b\) for sampling-capacitor voltage on branch
+\(b\). The amplifier delivers output current \(-g_m s-x/R_o\) into \(C_o\).
+During sampling, with branch voltage \(u_{1,b}\), the model is
+\begin{align}
+ \dot p_b &= \frac{u_{1,b}-p_b}{2R_{\rm on}C_{s,b}}, &
+ \dot x &= \frac{-g_m s-x/R_o}{C_o}, & \dot s &= \dot x.
+ \label{eq:sc-sampling}
+\end{align}
+During charge transfer, define \(i_b=(u_{2,b}-s-p_b)/(2R_{\rm on})\). Then
+\begin{align}
+ \dot p_b &= \frac{i_b}{C_{s,b}}, &
+ \dot x &= \frac{-g_m s-x/R_o+\sum_b i_b}{C_o}, &
+ \dot s &= \dot x+\frac{\sum_b i_b}{C_{\rm tot}}.
+ \label{eq:sc-transfer}
+\end{align}
+The first \(N\) global states are the outputs, followed by amplifier-input
+voltages and branch capacitor voltages. Interstage sources are ideal buffered
+copies of outputs; driver loading and switch parasitics are not modeled.
+
+Let \(u_b\) be the signed branch input voltage, supplied by an external input,
+an interstage output, or a DAC. For delaying timing, \(u_{1,b}=u_b\) and
+\(u_{2,b}=0\); for non-delaying timing, \(u_{1,b}=0\) and
+\(u_{2,b}=-u_b\). This is the parasitic-insensitive
+switching arrangement: the source-side plate connects to a driven voltage in
+both phases, while the other connects to ground or the inverting node. The
+model assumes ideal sources and omits sampling-plate parasitic capacitances;
+with finite amplifier gain and settling, the inverting node is not exactly at
+virtual ground, so the model does not quantify residual parasitic sensitivity.
+The two phases each last \(T_s/2\). The existing
+continuous-time simulator uses \(K=2\), with sampling at odd step indices and
+transfer at even indices; the comparator updates after transfer and holds its
+previous decision during sampling. Thus full-clock records are at indices
+\(0,2,4,\ldots\). Sampled inputs are held across both half-periods, while
+continuous-time inputs evolve within each phase. DACs use held, unfiltered
+constant pulses, with their connections determined by the phase matrices.
 
 \section{Noise model}
 
@@ -309,6 +422,24 @@ macromodel parameter; it is not counted as an additional external Johnson-noise
 resistor.  The distinction between independent input voltage and current noise
 follows the standard op-amp noise model~\cite{analog_mt047}.
 
+For switched capacitors, each branch's two switches have a combined one-sided
+voltage-noise PSD \(4k_BT(2R_{\rm on})\). If \(\vect{b}_b\) maps that
+voltage into the state derivatives in the active phase, the corresponding
+two-sided intensity contribution is
+\begin{equation}
+ \mat Q_{\rm sw}=4k_BT R_{\rm on}\sum_b\vect b_b\vect b_b^T.
+ \label{eq:sc-noise}
+\end{equation}
+The phase-specific vectors follow from Eqs.~\eqref{eq:sc-sampling} and
+\eqref{eq:sc-transfer}; thus their state-noise contributions can be correlated.
+For a fully settled isolated sampling branch, the capacitor voltage variance
+approaches \(k_BT/C_s\). Finite phase duration is handled by integrating
+Eq.~\eqref{eq:qd} over \(T_s/2\), rather than inserting this limit directly.
+Independent input-referred amplifier voltage noise drives the amplifier
+output current through \(g_m\); input current noise enters the summing node.
+Both use one-sided user-supplied densities and act in both phases. The
+effective \(R_o\) is not assigned independent resistor noise.
+
 Comparator noise is modeled separately as input-referred decision noise.  An
 RMS value per decision adds
 \begin{equation}
@@ -337,9 +468,12 @@ normal samples to produce the per-step excitation.
 \section{Validation and implementation correspondence}
 
 The equations in this note correspond to the classes \texttt{Frontend},
-\texttt{Discretization}, \texttt{GmC}, and \texttt{ActiveRC}.  The ideal and
-realized models are tested both against analytical state-space identities and
-against ngspice netlists.  In particular, the active-RC validation checks the
+\texttt{Discretization}, \texttt{GmC}, \texttt{ActiveRC}, and
+\texttt{SwitchedCapacitor}. The ideal and continuous-time circuit models are
+tested against analytical state-space identities; Gm-C and Active-RC are also
+tested against ngspice netlists. Switched-capacitor phase equations and
+sampling noise are checked against independent calculations. In particular,
+the active-RC validation checks the
 physical resistor inventory and the independently generated resistor-noise
 spectrum.  Future revisions of this document should add numerical examples
 and a table mapping every public parameter to its equation and
