@@ -4,6 +4,7 @@
 ._profile_simulator_stats.txt
 .pytest_cache
 docs/build
+docs/circuit/build/
 build
 src/cbadc.egg-info
 tests/cadence_validation/.cadence/

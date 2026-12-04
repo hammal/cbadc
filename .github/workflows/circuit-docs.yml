@@ -1,0 +1,27 @@
+name: Circuit documentation
+
+on: workflow_call
+
+jobs:
+  build:
+    name: "Build circuit model PDF"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install LuaLaTeX toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            latexmk texlive-latex-extra texlive-luatex texlive-pictures \
+            texlive-publishers texlive-science
+
+      - name: Build circuit documentation
+        run: make circuit-docs
+
+      - name: Upload circuit documentation
+        uses: actions/upload-artifact@v7
+        with:
+          name: circuit-documentation
+          path: docs/circuit/build/frontend-model.pdf
+          if-no-files-found: error
