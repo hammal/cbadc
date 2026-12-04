@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from scipy.linalg import expm
 from scipy.signal import TransferFunction, lfilter, zpk2tf
 
 from cbadc import Frontend, delsig, snr
@@ -242,3 +243,121 @@ def test_from_delsig_ntf_normalises_rz_like_nrz():
         u_hat = af.wiener_filter(OSR=OSR)(sim["v"])[2048:-512, 0, 0]
         assert u_hat.mean() / 0.3 == pytest.approx(1.0, abs=0.01)
         assert np.max(np.abs(sim["x"])) < 5.0
+
+
+def _sampled_dc_stf(af):
+    """Solve the separate state/readout DC equations, including held DAC D_v."""
+    dz = af.discretize()
+    A, B_u, C = dz.A_d[0, 0], dz.B_u[0, 0], dz.C[0, 0]
+    B_v = dz.ABCD[0, 0, : dz.N_x, dz.N_x :]
+    D_v = dz.ABCD[0, 0, dz.N_x :, dz.N_x :] - C @ B_v
+    system = np.block([[np.eye(dz.N_x) - A, -B_v], [-C, np.eye(af.M) - D_v]])
+    drive = np.vstack((B_u, dz.D_L[0, 0]))
+    return np.linalg.solve(system, drive)[-1, 0]
+
+
+def _pulse_aware_ntf(af, z):
+    """Evaluate feedback from CT pulse integrals, independently of discretize.
+
+    A pulse launched by v[i-1] drives the next state; each tail from an
+    earlier launch adds a power of z**-1. The direct DAC term uses the held
+    decision v[i-1], consistent with the one-step discretization tests.
+    """
+    A, B_v = af.A[0, 0], af.B[0, 0, :, af.L :]
+    C, D_v = af.C[0, 0], af.D[0, 0, :, af.L :]
+    delay, width = af.dac[0].window or (0.0, 1.0)
+    augmented = np.block([[A, B_v], [np.zeros((af.M, af.N + af.M))]])
+    A_d = expm(A * af.dt)
+    pulses = []
+    for lag in range(int(np.ceil(delay + width))):
+        start, end = max(0.0, delay - lag), min(1.0, delay + width - lag)
+        if start < end:
+            integral = expm(augmented * ((end - start) * af.dt))[: af.N, af.N :]
+            pulses.append((lag, expm(A * ((1.0 - end) * af.dt)) @ integral))
+    result = []
+    for zi in z:
+        drive = sum(integral / zi**lag for lag, integral in pulses)
+        loop = C @ np.linalg.solve(zi * np.eye(af.N) - A_d, drive) + D_v / zi
+        result.append(1.0 / (1.0 - loop.item()))
+    return np.asarray(result)
+
+
+@pytest.mark.parametrize("form", ["FF", "FB"])
+@pytest.mark.parametrize("tdac", [(0, 1), (0, 0.5), (0.25, 0.75), (0.25, 1.25)])
+@pytest.mark.parametrize("input_gain", [1.0, 2.5, -2.5])
+def test_from_delsig_ntf_normalizes_complete_sampled_loop(
+    monkeypatch, form, tdac, input_gain
+):
+    """Normalize only the input, preserving the pulse-aware synthesized NTF.
+
+    DELSIG's DC STF is already unity in these examples. Scale its analog
+    input deliberately to catch a no-op normalization, retaining the sign.
+    """
+    osr, bw = 32, 1 / 64
+    ntf = delsig.synthesizeNTF(order=3, OSR=osr, opt=1, H_inf=1.5)
+    ABCDc, tdac2 = delsig.realizeNTF_ct(ntf, form=form, tdac=tdac)
+    state_count = ABCDc.shape[0] - 1  # one comparator, one analog input
+    ABCDc[:state_count, state_count] *= input_gain
+    monkeypatch.setattr(
+        delsig, "realizeNTF_ct", lambda *args, **kwargs: (ABCDc.copy(), tdac2.copy())
+    )
+    kwargs = dict(BW=bw, OSR=osr, form=form, tdac=tdac, nlev=2)
+    raw, raw_osr = Frontend.from_delsig_ntf(ntf, **kwargs, normalize_stf=False)
+    normalized, normalized_osr = Frontend.from_delsig_ntf(ntf, **kwargs)
+    reference = Frontend.ctsdm(ABCDc, tdac2, dt=1 / (2 * bw * osr), levels=2)
+
+    # normalize_stf=False is exactly the original CT realization.
+    for actual, expected in zip(raw.abcd, reference.abcd):
+        np.testing.assert_array_equal(actual, expected)
+    assert raw_osr == normalized_osr == osr
+    assert raw.dt == normalized.dt == reference.dt
+    assert raw.dac[0].window == normalized.dac[0].window == reference.dac[0].window
+    np.testing.assert_array_equal(raw.levels, normalized.levels)
+    for name in ("A", "C", "D", "C_hat", "D_hat"):
+        np.testing.assert_array_equal(getattr(raw, name), getattr(normalized, name))
+    np.testing.assert_array_equal(raw.B[..., raw.L :], normalized.B[..., raw.L :])
+
+    raw_gain = _sampled_dc_stf(raw)
+    assert raw_gain == pytest.approx(input_gain, abs=1e-12)
+    assert _sampled_dc_stf(normalized) == pytest.approx(np.sign(input_gain), abs=1e-12)
+    np.testing.assert_allclose(normalized.B[..., 0], raw.B[..., 0] / abs(raw_gain))
+    dz = raw.discretize()
+    np.testing.assert_array_equal(dz.ABCD, normalized.discretize().ABCD)
+    if tdac[1] > 1:
+        assert dz.N_x > raw.N and dz.N_memory == raw.M
+        D_v = dz.ABCD[0, 0, dz.N_x :, dz.N_x :] - (
+            dz.C[0, 0] @ dz.ABCD[0, 0, : dz.N_x, dz.N_x :]
+        )
+        assert np.any(np.abs(D_v) > 0.1)
+    else:
+        assert dz.N_x == raw.N
+
+    z = np.exp(2j * np.pi * np.linspace(0.001, 0.49, 200))
+    target = ntf.gain * np.prod(z[:, None] - ntf.zeros, axis=1)
+    target /= np.prod(z[:, None] - ntf.poles, axis=1)
+    for af in (raw, normalized):
+        np.testing.assert_allclose(
+            _pulse_aware_ntf(af, z), target, atol=1e-11, rtol=1e-10
+        )
+
+
+def test_stf_normalization_includes_augmented_readout_and_feedthrough(monkeypatch):
+    """A finite-DC loop exposes readout/feedthrough errors hidden by integrators."""
+    ntf = delsig.synthesizeNTF(3, 32, opt=1, H_inf=1.5)
+    # Substitute a leaky CT loop with direct DAC feedthrough. Its delayed
+    # pulse still adds memory, but C @ (I - A_d - B_v C)^-1 B_u is incorrect.
+    ABCDc = np.array([[-0.7, 1.2, -0.8], [1.5, 0.0, 0.1]])
+    tdac = np.array([[0.25, 1.25]])
+    monkeypatch.setattr(
+        delsig, "realizeNTF_ct", lambda *args, **kwargs: (ABCDc.copy(), tdac.copy())
+    )
+    kwargs = dict(BW=1 / 64, OSR=32, tdac=(0.25, 1.25))
+    raw, _ = Frontend.from_delsig_ntf(ntf, **kwargs, normalize_stf=False)
+    normalized, _ = Frontend.from_delsig_ntf(ntf, **kwargs)
+    # Independent CT steady-state equations: x=(1.2 u - 0.8 v)/0.7,
+    # v=1.5 x+0.1 v. The full-width delayed pulse has unit DC area.
+    expected = (1.5 * 1.2) / (0.7 * (1 - 0.1) + 1.5 * 0.8)
+    assert _sampled_dc_stf(raw) == pytest.approx(expected, abs=1e-12)
+    assert _sampled_dc_stf(normalized) == pytest.approx(1.0, abs=1e-12)
+    np.testing.assert_allclose(normalized.B[..., 0], raw.B[..., 0] / expected)
+    np.testing.assert_array_equal(raw.discretize().ABCD, normalized.discretize().ABCD)

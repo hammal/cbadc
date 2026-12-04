@@ -2440,7 +2440,10 @@ class Frontend(StateSpace):
             Number of quantizer levels.
             Defaults to ``2``.
         normalize_stf : bool, optional
-            Normalize the signal transfer function at DC.
+            Normalize the magnitude of the sampled signal transfer function
+            at DC by scaling only the analog-input coupling. The sampled
+            realization includes DAC pulse memory and direct feedthrough;
+            feedback dynamics, timing, and quantizer levels are preserved.
             Defaults to ``True``.
 
         Returns
@@ -2456,18 +2459,18 @@ class Frontend(StateSpace):
         dt = 1.0 / (2.0 * float(BW) * float(OSR))
         af = Frontend.ctsdm(ABCDc, tdac2, dt=dt, levels=int(nlev))
         if normalize_stf:
-            # Use sampled maps so B_v includes the chosen DAC window, including
-            # return-to-zero or delayed pulses. Linearise the quantiser as
-            # v = C x. Then x_next = A_d x + B_u u + B_v v, so at DC
-            # (I - A_d - B_v C) x = B_u u. C[-1] reads the last comparator.
+            # Linearise v[i] = y[i] in the complete sampled recurrence:
+            # [z[i]; v[i]] = ABCD [z[i-1]; v[i-1]] + [B_u; C B_u + D_L] u.
+            # z includes pulse memory when a DAC window extends past T. The
+            # comparator rows include its augmented readout and D_v v[i-1].
+            # Solve at DC rather than assuming v = af.C x or dz.N_x = af.N.
             dz = af.discretize()
-            N = af.N
-            A_d, B_u, B_v = dz.A_d[0, 0], dz.B_u[0, 0], dz.ABCD[0, 0, :N, N:]
-            C = af.C[0, 0]
-            gain = C[-1] @ np.linalg.solve(np.eye(N) - A_d - B_v @ C, B_u)
+            step, B_u = dz.ABCD[0, 0], dz.B_u[0, 0]
+            drive = np.vstack((B_u, dz.C[0, 0] @ B_u + dz.D_L[0, 0]))
+            gain = np.linalg.solve(np.eye(step.shape[0]) - step, drive)[-1, 0]
             # Scale only the input coupling: |STF(0)| becomes one, while the
             # feedback dynamics and quantiser code levels stay as designed.
-            af.B[..., 0] /= np.abs(gain[0])
+            af.B[..., 0] /= np.abs(gain)
         return af, float(OSR)
 
     @staticmethod
